@@ -549,3 +549,87 @@ button {
     flex-direction: column;
   }
 }
+
+.admin-toggle {
+  margin-inline-start: 12px;
+}
+
+.admin-panel,
+.admin-list {
+  display: grid;
+  gap: 14px;
+}
+
+.admin-panel h1 {
+  margin: 0;
+}
+
+.admin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.admin-form {
+  margin: 0;
+}
+
+.admin-form fieldset {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+
+.admin-form legend {
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+
+.admin-form .admin-actions {
+  margin-top: 8px;
+}
+
+.admin-search {
+  display: grid;
+  gap: 6px;
+}
+
+.admin-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.admin-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+
+.admin-row .admin-actions {
+  flex-shrink: 0;
+}
+
+.admin-panel button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+@media (max-width: 560px) {
+  .admin-toggle {
+    display: block;
+    margin: 8px 0 0;
+  }
+
+  .admin-row {
+    flex-direction: column;
+  }
+
+  .admin-actions > button {
+    max-width: 100%;
+  }
+}

@@ -61,14 +61,14 @@ async function signIn(id = userId) {
   return response.json();
 }
 
-before(async () => {
+async function startServer() {
   const reservation = net.createServer().listen(0, "127.0.0.1");
   await once(reservation, "listening");
   const { port } = reservation.address();
   await new Promise((resolve) => reservation.close(resolve));
-  workdir = await fs.mkdtemp(path.join(os.tmpdir(), "method-map-auth-"));
-  url = `http://127.0.0.1:${port}/api`;
-  server = spawn(process.execPath, [path.join(__dirname, "index.js")], {
+  workdir ??= await fs.mkdtemp(path.join(os.tmpdir(), "method-map-auth-"));
+  const address = `http://127.0.0.1:${port}/api`;
+  const child = spawn(process.execPath, [path.join(__dirname, "index.js")], {
     cwd: workdir,
     env: {
       ...process.env,
@@ -82,19 +82,39 @@ before(async () => {
     },
     stdio: "ignore",
   });
-  serverClosed = once(server, "close");
-  for (let attempt = 0; attempt < 50; attempt++) {
-    try {
-      const response = await request("/health", 200);
-      assert.equal((await response.json()).ok, true);
-      return;
-    } catch (error) {
-      if (error.name !== "TypeError" || server.exitCode !== null) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+  const closed = once(child, "close");
+  try {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try {
+        const response = await fetch(address + "/health");
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).ok, true);
+        return { address, child, closed };
+      } catch (error) {
+        if (error.name !== "TypeError" || child.exitCode !== null) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
     }
+    assert.fail("Test API did not start");
+  } catch (error) {
+    child.kill();
+    await closed;
+    throw error;
   }
-  assert.fail("Test API did not start");
-});
+}
+
+async function restartServer() {
+  if (server) {
+    server.kill();
+    await serverClosed;
+  }
+  const instance = await startServer();
+  url = instance.address;
+  server = instance.child;
+  serverClosed = instance.closed;
+}
+
+before(restartServer);
 
 after(async () => {
   if (server) {
@@ -200,6 +220,7 @@ test("CORS only grants the configured origin and allows bearer preflight", async
   });
   assert.equal(response.headers.get("access-control-allow-origin"), appOrigin);
   assert.match(response.headers.get("access-control-allow-headers"), /Authorization/i);
+  assert.match(response.headers.get("access-control-allow-methods"), /PUT/);
   const other = await request("/cities", 200, { headers: { Origin: "https://other.example" } });
   assert.equal(other.headers.get("access-control-allow-origin"), null);
   assert.equal(other.headers.get("x-content-type-options"), "nosniff");
@@ -233,4 +254,112 @@ test("limits writes per user and login/write requests per IP", async () => {
   assert.equal(response.status, 429);
   assert.match(response.headers.get("retry-after"), /^[1-9][0-9]*$/);
   await request("/materials", 200);
+});
+
+test("administrator updates catalog, preserves links and data across restart, and deletes with a count check", async () => {
+  await restartServer();
+  const { token } = await signIn(adminId);
+  const ordinary = (await signIn()).token;
+  const cityDraft = { name: "Admin test city", x: 10, y: 20 };
+  const otherCityDraft = { name: "Destination city", x: 30, y: 40 };
+  const createCity = async (body) => (await request("/cities", 201, { token, body, method: "POST" })).json();
+  const city = await createCity(cityDraft);
+  const destination = await createCity(otherCityDraft);
+  const cityRoute = "/cities/" + city.id;
+
+  const draft = { cityId: city.id, title: "Original", author: "First author", url: "https://example.com/original", description: "" };
+  const createMaterial = async (body) => (await request("/materials", 201, { token, body, method: "POST" })).json();
+  const material = await createMaterial(draft);
+  const materialRoute = "/materials/" + material.id;
+
+  for (const [route, body] of [[cityRoute, cityDraft], [materialRoute, draft]]) {
+    await request(route, 401, { method: "PUT", body });
+    await request(route, 403, { method: "PUT", body, token: ordinary });
+  }
+  const put = (route, status, body) => request(route, status, { token, body, method: "PUT" });
+  await put("/cities/0", 400, cityDraft);
+  await put("/cities/900000001", 404, cityDraft);
+  await put(cityRoute, 400, { ...cityDraft, x: "10" });
+  await put(cityRoute, 400, { ...cityDraft, y: 411 });
+  await put(cityRoute, 400, { ...cityDraft, created_by: adminId });
+  await put(cityRoute, 409, otherCityDraft);
+  const rename = { name: "Renamed city", x: 0, y: 410 };
+  const savedCity = await (await put(cityRoute, 200, rename)).json();
+  assert.deepEqual(savedCity, { id: city.id, ...rename });
+
+  const list = async (cityId) => (await request("/materials?cityId=" + cityId, 200)).json();
+  assert.equal((await list(city.id))[0].city, rename.name);
+  await put("/materials/900000001", 404, draft);
+  await put(materialRoute, 400, { ...draft, url: "ftp://example.com" });
+  await put(materialRoute, 400, { ...draft, cityId: 900000001 });
+  await put(materialRoute, 400, { ...draft, description: 1 });
+  const edited = {
+    cityId: destination.id, title: "Edited publication", author: "New author",
+    url: "https://example.com/edited", description: "New description",
+  };
+  const updated = await (await put(materialRoute, 200, edited)).json();
+  assert.deepEqual(updated, { id: material.id, ...edited, createdAt: material.created_at });
+  assert.deepEqual(await list(city.id), []);
+
+  await restartServer();
+  const cities = await (await request("/cities", 200)).json();
+  assert.deepEqual(cities.find(({ id }) => id === city.id), savedCity);
+  assert.deepEqual(await list(destination.id), [{ ...updated, city: destination.name }]);
+  await request(cityRoute, 200, { method: "DELETE", token });
+
+  const destinationRoute = "/cities/" + destination.id;
+  await request(destinationRoute + "?expectedMaterialCount=invalid", 400, { method: "DELETE", token });
+  await request(destinationRoute + "?expectedMaterialCount=0", 409, { method: "DELETE", token });
+  assert.equal((await list(destination.id)).length, 1);
+  await request(materialRoute, 200, { method: "DELETE", token });
+  await request(materialRoute, 404, { method: "DELETE", token });
+  await createMaterial({ ...draft, cityId: destination.id });
+  await request(destinationRoute + "?expectedMaterialCount=1", 200, { method: "DELETE", token });
+  assert.deepEqual(await list(destination.id), []);
+  await request(destinationRoute, 404, { method: "DELETE", token });
+});
+
+test("administrator management handles conflicts, revocation, restart, and concurrent removals", async () => {
+  await restartServer();
+  const { token } = await signIn(adminId);
+  const second = (await signIn()).token;
+  const add = (vkUserId, status) => request("/admins", status, { method: "POST", body: { vkUserId }, token });
+  const remove = (id, bearer, address = url) => fetch(address + "/admins/" + id, {
+    method: "DELETE",
+    headers: { Authorization: "Bearer " + bearer },
+  });
+
+  await add("not-a-number", 400);
+  const response = await add(userId, 201);
+  assert.equal((await response.json()).admin.vkUserId, userId);
+  await add(userId, 409);
+  assert.equal((await remove("510099", token)).status, 404);
+  await request("/admins", 200, { token: second });
+  assert.equal((await remove(userId, token)).status, 200);
+  const denied = await request("/admins", 403, { token: second });
+  assert.equal((await denied.json()).code, "ADMIN_REQUIRED");
+  const user = await (await request("/me", 200, { token: second })).json();
+  assert.equal(user.user.isAdmin, false);
+  await request("/cities/900000001", 403, { method: "PUT", body: { name: "City", x: 0, y: 0 }, token: second });
+  assert.equal((await remove(adminId, token)).status, 400);
+
+  await add(userId, 201);
+  await restartServer();
+  const beforeDelete = await (await request("/admins", 200, { token: second })).json();
+  assert.equal(beforeDelete.length, 2);
+  const peer = await startServer();
+  let results;
+  try {
+    results = await Promise.all([remove(adminId, token), remove(userId, second, peer.address)]);
+  } finally {
+    peer.child.kill();
+    await peer.closed;
+  }
+  assert.deepEqual(results.map(({ status }) => status).sort(), [200, 400]);
+  const survivingToken = results[0].status === 400 ? token : second;
+  const removedToken = survivingToken === token ? second : token;
+  await restartServer();
+  const remaining = await (await request("/admins", 200, { token: survivingToken })).json();
+  assert.equal(remaining.length, 1);
+  await request("/admins", 403, { token: removedToken });
 });

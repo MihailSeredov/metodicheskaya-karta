@@ -46,7 +46,7 @@ app.disable("x-powered-by");
 app.set("json escape", true);
 app.use(cors({
   origin: allowedOrigins,
-  methods: ["GET", "POST", "DELETE"],
+  methods: ["GET", "POST", "PUT", "DELETE"],
   allowedHeaders: ["Authorization", "Content-Type"],
   exposedHeaders: ["Retry-After"],
 }));
@@ -204,7 +204,7 @@ function authenticate(req, res, next) {
 
 function requireAdmin(req, res, next) {
   if (!req.user.isAdmin) {
-    return res.status(403).json({ error: "Требуются права администратора" });
+    return res.status(403).json({ code: "ADMIN_REQUIRED", error: "Требуются права администратора" });
   }
   next();
 }
@@ -267,16 +267,27 @@ app.get("/api/cities", (req, res) => {
   );
 });
 
+function validCity(body) {
+  const { name, x, y } = body || {};
+  return typeof name === "string" && Boolean(name.trim()) &&
+    name.trim().length <= 100 &&
+    Number.isFinite(x) && Number.isFinite(y) &&
+    x >= 0 && x <= 960 && y >= 0 && y <= 410;
+}
+
+function hasOnlyFields(body, fields) {
+  return body && !Array.isArray(body) && Object.keys(body).every((key) => fields.includes(key));
+}
+
+const findCity = db.prepare("SELECT id, name, x, y FROM cities WHERE id = ?");
+
 // Добавлять город может пользователь с действительной сессией VK.
 app.post("/api/cities", limitWritesByIp, authenticate, limitWritesByUser, parseJson, (req, res) => {
-  const { name, x, y } = req.body || {};
-
-  if (typeof name !== "string" || !name.trim() ||
-      name.trim().length > 100 ||
-      !Number.isFinite(x) || !Number.isFinite(y) ||
-      x < 0 || x > 960 || y < 0 || y > 410) {
+  if (!validCity(req.body)) {
     return res.status(400).json({ error: "Проверьте название и координаты города" });
   }
+
+  const { name, x, y } = req.body;
 
   try {
     const result = db.prepare(`
@@ -285,15 +296,46 @@ app.post("/api/cities", limitWritesByIp, authenticate, limitWritesByUser, parseJ
     `).run(name.trim(), x, y, req.user.vkUserId);
 
     res.status(201).json(
-      db.prepare("SELECT id, name, x, y FROM cities WHERE id = ?")
-        .get(result.lastInsertRowid)
+      findCity.get(result.lastInsertRowid)
     );
   } catch (error) {
-    if (error.code?.startsWith("SQLITE_CONSTRAINT")) {
+    if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
       return res.status(409).json({ error: "Такой город уже существует" });
     }
     throw error;
   }
+});
+
+app.put("/api/cities/:id", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, parseJson, (req, res) => {
+  const id = parseRowId(req.params.id);
+  if (id === null || !hasOnlyFields(req.body, ["name", "x", "y"]) || !validCity(req.body)) {
+    return res.status(400).json({ error: "Проверьте идентификатор, название и координаты города" });
+  }
+
+  const { name, x, y } = req.body;
+  try {
+    const city = db.prepare(`
+      UPDATE cities SET name = ?, x = ?, y = ? WHERE id = ?
+      RETURNING id, name, x, y
+    `).get(name.trim(), x, y, id);
+    if (!city) return res.status(404).json({ error: "Город не найден" });
+    res.json(city);
+  } catch (error) {
+    if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
+      return res.status(409).json({ error: "Такой город уже существует" });
+    }
+    throw error;
+  }
+});
+
+const deleteCity = db.transaction((id, expectedCount) => {
+  if (!findCity.get(id)) return 404;
+  if (expectedCount !== undefined &&
+      db.prepare("SELECT COUNT(*) AS count FROM materials WHERE city_id = ?").get(id).count !== expectedCount) {
+    return 409;
+  }
+  db.prepare("DELETE FROM cities WHERE id = ?").run(id);
+  return 200;
 });
 
 // Удалять город и его материалы может только администратор.
@@ -301,9 +343,21 @@ app.delete("/api/cities/:id", limitWritesByIp, authenticate, limitWritesByUser, 
   const id = parseRowId(req.params.id);
   if (id === null) return res.status(400).json({ error: "Неверный идентификатор" });
 
-  const result = db.prepare("DELETE FROM cities WHERE id = ?").run(id);
+  const rawCount = req.query.expectedMaterialCount;
+  const expectedCount = rawCount === undefined ? undefined
+    : typeof rawCount === "string" && /^(0|[1-9][0-9]*)$/.test(rawCount) ? Number(rawCount) : NaN;
+  if (expectedCount !== undefined && !Number.isSafeInteger(expectedCount)) {
+    return res.status(400).json({ error: "Неверное количество связанных материалов" });
+  }
 
-  if (!result.changes) {
+  const status = deleteCity.immediate(id, expectedCount);
+  if (status === 409) {
+    return res.status(409).json({
+      code: "MATERIAL_COUNT_CHANGED",
+      error: "Количество материалов изменилось. Проверьте обновлённый список и подтвердите удаление снова.",
+    });
+  }
+  if (status === 404) {
     return res.status(404).json({ error: "Город не найден" });
   }
 
@@ -334,38 +388,62 @@ app.get("/api/materials", (req, res) => {
   );
 });
 
-// Добавлять материал может пользователь с действительной сессией VK.
-app.post("/api/materials", limitWritesByIp, authenticate, limitWritesByUser, parseJson, (req, res) => {
-  const { title, author, url, description = "" } = req.body || {};
-  const cityId = parseRowId(req.body?.cityId);
-
+function parseMaterial(body) {
+  const { title, author, url, description = "" } = body || {};
+  const cityId = parseRowId(body?.cityId);
   if (cityId === null ||
       typeof title !== "string" || !title.trim() || title.length > 200 ||
       typeof author !== "string" || !author.trim() || author.length > 150 ||
       !validHttpUrl(url) ||
       typeof description !== "string" || description.length > 3000) {
+    return null;
+  }
+  return [cityId, title.trim(), author.trim(), url.trim(), description.trim()];
+}
+
+// Добавлять материал может пользователь с действительной сессией VK.
+app.post("/api/materials", limitWritesByIp, authenticate, limitWritesByUser, parseJson, (req, res) => {
+  const fields = parseMaterial(req.body);
+  if (!fields) {
     return res.status(400).json({ error: "Проверьте поля материала" });
   }
-
-  const city = db.prepare("SELECT id FROM cities WHERE id = ?")
-    .get(cityId);
-
-  if (!city) {
+  if (!findCity.get(fields[0])) {
     return res.status(400).json({ error: "Сначала добавьте город" });
   }
 
   const result = db.prepare(`
     INSERT INTO materials (city_id, title, author, url, description, created_by)
     VALUES (?, ?, ?, ?, ?, ?)
-  `).run(
-    cityId, title.trim(), author.trim(), url.trim(),
-    description.trim(), req.user.vkUserId
-  );
+  `).run(...fields, req.user.vkUserId);
 
   res.status(201).json(
     db.prepare("SELECT id, city_id, title, author, url, description, created_at FROM materials WHERE id = ?")
       .get(result.lastInsertRowid)
   );
+});
+
+app.put("/api/materials/:id", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, parseJson, (req, res) => {
+  const id = parseRowId(req.params.id);
+  const fields = parseMaterial(req.body);
+  if (id === null || !fields || typeof req.body.description !== "string" ||
+      !hasOnlyFields(req.body, ["cityId", "title", "author", "url", "description"])) {
+    return res.status(400).json({ error: "Проверьте идентификатор и поля материала" });
+  }
+
+  try {
+    const material = db.prepare(`
+      UPDATE materials SET city_id = ?, title = ?, author = ?, url = ?, description = ?
+      WHERE id = ? RETURNING id, city_id AS cityId, title, author, url,
+        description, created_at AS createdAt
+    `).get(...fields, id);
+    if (!material) return res.status(404).json({ error: "Материал не найден" });
+    res.json(material);
+  } catch (error) {
+    if (error.code === "SQLITE_CONSTRAINT_FOREIGNKEY") {
+      return res.status(400).json({ error: "Выбранный город не существует" });
+    }
+    throw error;
+  }
 });
 
 // Удаление материала доступно только администраторам.
@@ -399,14 +477,20 @@ app.post("/api/admins", limitWritesByIp, authenticate, limitWritesByUser, requir
     return res.status(400).json({ error: "Укажите числовой VK ID" });
   }
 
-  db.prepare("INSERT OR IGNORE INTO admins (vk_user_id) VALUES (?)").run(id);
-  res.status(201).json({ ok: true });
+  const result = insertAdmin.run(id);
+  if (!result.changes) {
+    return res.status(409).json({ error: "Этот пользователь уже администратор" });
+  }
+  const admin = db.prepare("SELECT vk_user_id AS vkUserId, created_at AS createdAt FROM admins WHERE vk_user_id = ?").get(id);
+  res.status(201).json({ ok: true, admin });
 });
 
-const deleteAdmin = db.transaction((id) => {
-  if (adminCount.get().count <= 1) return false;
+const deleteAdmin = db.transaction((id, actorId) => {
+  if (!selectAdmin.get(actorId)) return 403;
+  if (!selectAdmin.get(id)) return 404;
+  if (adminCount.get().count <= 1) return 400;
   db.prepare("DELETE FROM admins WHERE vk_user_id = ?").run(id);
-  return true;
+  return 200;
 });
 
 app.delete("/api/admins/:vkUserId", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, (req, res) => {
@@ -416,7 +500,12 @@ app.delete("/api/admins/:vkUserId", limitWritesByIp, authenticate, limitWritesBy
     return res.status(400).json({ error: "Неверный VK ID" });
   }
 
-  if (!deleteAdmin.immediate(id)) {
+  const status = deleteAdmin.immediate(id, req.user.vkUserId);
+  if (status === 403) {
+    return res.status(403).json({ code: "ADMIN_REQUIRED", error: "Требуются права администратора" });
+  }
+  if (status === 404) return res.status(404).json({ error: "Администратор не найден" });
+  if (status === 400) {
     return res.status(400).json({ error: "Нельзя удалить последнего администратора" });
   }
 

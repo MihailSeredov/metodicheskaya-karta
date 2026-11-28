@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import bridge from "@vkontakte/vk-bridge";
+import AdminPanel from "./AdminPanel.jsx";
 import "./App.css";
 
 const expiredSession = {
@@ -37,11 +38,11 @@ function externalUrl(value) {
 
 
 
-async function requestApi(path, { body, token, signal } = {}) {
+async function requestApi(path, { body, token, signal, method = body ? "POST" : "GET" } = {}) {
   let response;
   try {
     response = await fetch(path, {
-      method: body ? "POST" : "GET",
+      method,
       headers: {
         ...(body && { "Content-Type": "application/json" }),
         ...(token && { Authorization: "Bearer " + token }),
@@ -58,6 +59,7 @@ async function requestApi(path, { body, token, signal } = {}) {
   if (!response.ok) {
     const error = new Error(data?.error || "Ошибка API (HTTP " + response.status + ").");
     error.status = response.status;
+    error.code = data?.code;
     throw error;
   }
   if (!data) throw new Error("Сервер вернул некорректный ответ.");
@@ -69,6 +71,9 @@ function App() {
     status: "checking",
     message: "Проверяем авторизацию...",
   });
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [adminNotice, setAdminNotice] = useState("");
   const [cities, setCities] = useState([]);
   const [materials, setMaterials] = useState([]);
   const [catalog, setCatalog] = useState({ loading: true, error: "" });
@@ -106,8 +111,12 @@ function App() {
         if (!Array.isArray(loadedCities) || !Array.isArray(loadedMaterials)) {
           throw new Error("Сервер вернул некорректный список.");
         }
+        const ids = new Set(loadedCities.map((city) => city.id));
         setCities(loadedCities);
         setMaterials(loadedMaterials);
+        setSelectedCity((previous) => ids.has(previous) ? previous : "");
+        setForm((previous) => ids.has(previous.cityId) || !previous.cityId
+          ? previous : { ...previous, cityId: "" });
         setCatalog({ loading: false, error: "" });
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -163,6 +172,41 @@ function App() {
     const timer = setTimeout(() => setAuthInfo(expiredSession), Math.max(0, expiresAt - Date.now()));
     return () => clearTimeout(timer);
   }, [expiresAt]);
+
+  const handleAdminAccess = useCallback((status) => {
+    setAdminOpen(false);
+    if (status === 401) {
+      setAuthInfo(expiredSession);
+    } else {
+      setAuthInfo((previous) => previous.user
+        ? { ...previous, user: { ...previous.user, isAdmin: false } }
+        : previous);
+      setAdminNotice("Административные права отозваны. Публичная карта доступна.");
+    }
+  }, []);
+
+  function reloadCatalog() {
+    setCatalog({ loading: true, error: "" });
+    setLoadAttempt((attempt) => attempt + 1);
+  }
+
+  function applyCatalogChange(entity, action, record) {
+    if (entity === "cities") {
+      const id = record.id;
+      setCities((previous) => action === "delete"
+        ? previous.filter((city) => city.id !== id)
+        : previous.map((city) => city.id === id ? record : city));
+      if (action === "delete") {
+        setMaterials((previous) => previous.filter((item) => item.cityId !== id));
+        setSelectedCity((previous) => previous === id ? "" : previous);
+        setForm((previous) => previous.cityId === id ? { ...previous, cityId: "" } : previous);
+      }
+    } else {
+      setMaterials((previous) => action === "delete"
+        ? previous.filter((item) => item.id !== record.id)
+        : previous.map((item) => item.id === record.id ? record : item));
+    }
+  }
 
   const catalogReady = !catalog.loading && !catalog.error;
   const canAdd = Boolean(authInfo.token) && catalogReady;
@@ -322,9 +366,38 @@ function App() {
   ) : (
     authInfo.message
   )}
+  {authInfo.user?.isAdmin && (
+    <button
+      className="secondary-button admin-toggle"
+      type="button"
+      disabled={Boolean(submission) || adminBusy}
+      onClick={() => {
+        if (!adminOpen) reloadCatalog();
+        setAdminOpen(!adminOpen);
+      }}
+    >
+      {adminOpen ? "Вернуться к карте" : "Панель администратора"}
+    </button>
+  )}
+  {adminNotice && <p role="status">{adminNotice}</p>}
 </div>
 
 
+      {adminOpen && authInfo.user?.isAdmin ? (
+        <AdminPanel
+          token={authInfo.token}
+          busy={adminBusy}
+          setBusy={setAdminBusy}
+          userId={authInfo.user.vkUserId}
+          cities={cities}
+          materials={materials}
+          catalog={catalog}
+          reloadCatalog={reloadCatalog}
+          requestApi={requestApi}
+          onAccessLost={handleAdminAccess}
+          onCatalogChange={applyCatalogChange}
+        />
+      ) : (
       <main className="page">
         <section className="intro">
           <div>
@@ -355,10 +428,7 @@ function App() {
             <p role="alert">Не удалось загрузить города и материалы. {catalog.error}</p>
             <button
               className="secondary-button"
-              onClick={() => {
-                setCatalog({ loading: true, error: "" });
-                setLoadAttempt((attempt) => attempt + 1);
-              }}
+              onClick={reloadCatalog}
             >
               Повторить загрузку
             </button>
@@ -732,6 +802,7 @@ function App() {
           <span>Прототип · Версия 0.2</span>
         </footer>
       </main>
+      )}
     </div>
   );
 }
