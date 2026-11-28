@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import Icon from "./Icon.jsx";
 
 const sections = [
-  ["cities", "Города"],
-  ["materials", "Публикации"],
-  ["admins", "Администраторы"],
+  ["cities", "Города", "pin"],
+  ["materials", "Публикации", "book"],
+  ["admins", "Администраторы", "notebook"],
 ];
 
 function Editor({ entity, record, cities, busy, onSave, onCancel }) {
@@ -215,9 +216,12 @@ export default function AdminPanel({
 
   return (
     <main className="page admin-panel">
-      <h1>Панель администратора</h1>
+      <div className="admin-heading">
+        <span className="city-icon"><Icon name="notebook" /></span>
+        <h1>Панель администратора</h1>
+      </div>
       <nav aria-label="Разделы панели" className="admin-actions">
-        {sections.map(([key, label]) => (
+        {sections.map(([key, label, icon]) => (
           <button
             type="button"
             className={section === key ? "primary-button" : "secondary-button"}
@@ -226,6 +230,7 @@ export default function AdminPanel({
             aria-pressed={section === key}
             onClick={() => selectSection(key)}
           >
+            <Icon name={icon} />
             {label}
           </button>
         ))}

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import bridge from "@vkontakte/vk-bridge";
 import AdminPanel from "./AdminPanel.jsx";
+import Icon from "./Icon.jsx";
+import atmosphere from "./assets/atmosphere-workspace.jpg";
 import "./App.css";
 
 const expiredSession = {
@@ -337,50 +339,42 @@ function App() {
           href="#"
           onClick={(event) => event.preventDefault()}
         >
-          <span className="brand-icon">М</span>
+          <span className="brand-icon"><Icon name="book" /></span>
           <span>
-            <strong>МЕТОДИЧЕСКАЯ КАРТА</strong>
-            <small>Педагоги России · Обмен опытом</small>
+            <strong>Методическая карта</strong>
+            <small>Закрытый клуб педагогов</small>
           </span>
         </a>
 
-        <span className="prototype-label">ПРОТОТИП</span>
+        <div className="account">
+          <span className="account-status" role="status">
+            {authInfo.status === "authenticated" ? (
+              <>
+                ВКонтакте · ID {authInfo.user.vkUserId} ·{" "}
+                {authInfo.user.isAdmin
+                  ? "Администратор"
+                  : "Педагог"}
+              </>
+            ) : (
+              authInfo.message
+            )}
+          </span>
+          {authInfo.user?.isAdmin && (
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={Boolean(submission) || adminBusy}
+              onClick={() => {
+                if (!adminOpen) reloadCatalog();
+                setAdminOpen(!adminOpen);
+              }}
+            >
+              {adminOpen ? "Вернуться к карте" : "Панель администратора"}
+            </button>
+          )}
+          {adminNotice && <p role="status">{adminNotice}</p>}
+        </div>
       </header>
-
-
-<div
-  style={{
-    padding: "10px 20px",
-    background: "#ffffff",
-    borderBottom: "1px solid #e5e7eb",
-    fontSize: "14px",
-  }}
->
-  {authInfo.status === "authenticated" ? (
-    <>
-      ВКонтакте · ID {authInfo.user.vkUserId} ·{" "}
-      {authInfo.user.isAdmin
-        ? "Администратор"
-        : "Педагог"}
-    </>
-  ) : (
-    authInfo.message
-  )}
-  {authInfo.user?.isAdmin && (
-    <button
-      className="secondary-button admin-toggle"
-      type="button"
-      disabled={Boolean(submission) || adminBusy}
-      onClick={() => {
-        if (!adminOpen) reloadCatalog();
-        setAdminOpen(!adminOpen);
-      }}
-    >
-      {adminOpen ? "Вернуться к карте" : "Панель администратора"}
-    </button>
-  )}
-  {adminNotice && <p role="status">{adminNotice}</p>}
-</div>
 
 
       {adminOpen && authInfo.user?.isAdmin ? (
@@ -399,27 +393,29 @@ function App() {
         />
       ) : (
       <main className="page">
-        <section className="intro">
-          <div>
+        <section className="intro" aria-labelledby="welcome-heading">
+          <img className="intro-image" src={atmosphere} alt="" fetchPriority="high" />
+          <div className="intro-content">
             <p className="eyebrow">ЕДИНОЕ ПРОСТРАНСТВО ПЕДАГОГОВ</p>
-            <h1>Полезные идеи со всей России</h1>
+            <h1 id="welcome-heading">Полезные идеи<br />со всей России</h1>
             <p className="subtitle">
               Выбирайте город на карте и знакомьтесь с
               методическими материалами коллег.
             </p>
-          </div>
 
-          <button
-            className="primary-button"
-            disabled={Boolean(submission) || (!showForm && (!canAdd || !cities.length))}
-            onClick={() =>
-              showForm
-                ? setShowForm(false)
-                : openMaterialForm()
-            }
-          >
-            {showForm ? "Закрыть форму" : "+ Добавить материал"}
-          </button>
+            <button
+              className="primary-button"
+              disabled={Boolean(submission) || (!showForm && (!canAdd || !cities.length))}
+              onClick={() =>
+                showForm
+                  ? setShowForm(false)
+                  : openMaterialForm()
+              }
+            >
+              <Icon name="notebook" />
+              {showForm ? "Закрыть форму" : "Добавить материал"}
+            </button>
+          </div>
         </section>
 
         {catalog.loading && <p role="status">Загружаем города и материалы…</p>}
@@ -436,8 +432,8 @@ function App() {
         )}
 
         {showForm && (
-          <form className="material-form" onSubmit={addMaterial}>
-            <h2>Новый материал</h2>
+          <form className="material-form material-create" onSubmit={addMaterial}>
+            <h2><Icon name="notebook" /> Новый материал</h2>
             <p>
               Добавьте ссылку на публикацию или разработку
               в ВКонтакте.
@@ -526,7 +522,7 @@ function App() {
           <section className="map-card">
             <div className="section-heading">
               <div>
-                <h2>Карта России</h2>
+                <h2><Icon name="pin" /> Карта России</h2>
                 <p>
                   {canAdd
                     ? "Нажмите на контур карты, чтобы добавить город."
@@ -556,7 +552,7 @@ function App() {
                       cx="2"
                       cy="2"
                       r="1"
-                      fill="#d7e2e7"
+                      fill="#c5ac85"
                     />
                   </pattern>
                 </defs>
@@ -650,7 +646,7 @@ function App() {
                 className="material-form"
                 onSubmit={addCity}
               >
-                <h2>Добавить город</h2>
+                <h2><Icon name="pin" /> Добавить город</h2>
                 <p>
                   Укажите название города для выбранной точки.
                 </p>
@@ -709,8 +705,9 @@ function App() {
                     selectCity(city.id);
                   }}
                 >
+                  <Icon name="pin" />
                   {city.name}
-                  <span>
+                  <span className="city-chip-count">
                     {
                       materials.filter(
                         (item) => item.cityId === city.id
@@ -736,7 +733,7 @@ function App() {
                 <h2>{selectedCityName || "Выберите город"}</h2>
                 {catalogReady && <p>{cityMaterials.length} материалов</p>}
               </div>
-              <span className="city-icon">⌖</span>
+              <span className="city-icon"><Icon name="book" /></span>
             </div>
 
             <input
@@ -752,7 +749,7 @@ function App() {
                 const url = externalUrl(item.url);
                 return (
                   <article className="material-item" key={item.id}>
-                    <span className="material-tag">{selectedCityName}</span>
+                    <span className="material-tag"><Icon name="pin" />{selectedCityName}</span>
                     <h3>{item.title}</h3>
                     <p>
                       {item.description || "Описание не добавлено."}
@@ -772,7 +769,7 @@ function App() {
 
               {catalogReady && cityMaterials.length === 0 && (
                 <div className="empty-state">
-                  <span className="empty-icon">⌖</span>
+                  <span className="empty-icon"><Icon name={selectedCity ? "book" : "pin"} /></span>
                   <h3>
                     {selectedCity
                       ? (search.trim() ? "Ничего не найдено" : "Пока нет материалов")
@@ -799,7 +796,7 @@ function App() {
 
         <footer className="footer">
           <span>Методическая карта педагогов России</span>
-          <span>Прототип · Версия 0.2</span>
+          <span>Закрытый клуб педагогов</span>
         </footer>
       </main>
       )}
