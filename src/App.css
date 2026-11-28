@@ -230,8 +230,62 @@ button:disabled { opacity: .58; cursor: default; }
   background: radial-gradient(ellipse at 24% 20%, #fffaf0, #f5e8cf);
 }
 
-.russia-map { display: block; width: 100%; height: auto; }
-.land { fill: var(--sage); stroke: #728765; stroke-width: 2; stroke-linejoin: round; }
+.russia-map {
+  display: block;
+  width: 100%;
+  height: auto;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+}
+
+.russia-map.is-moving, .russia-map.is-moving * { cursor: grabbing; }
+
+.map-layer {
+  transform-origin: 0 0;
+  transform-box: view-box;
+  transition: transform .22s ease-out;
+}
+
+.russia-map.is-moving .map-layer { transition: none; }
+.can-place-city { cursor: crosshair; }
+.marker-hit { fill: transparent; }
+.map-preview-point { pointer-events: none; }
+.map-preview-point .marker-dot { fill: #a8660d; }
+
+.map-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px;
+  border-top: 1px solid var(--line);
+  background: #fff9ed;
+}
+
+.map-control {
+  display: grid;
+  place-items: center;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0 8px;
+  border: 1px solid #dbc9ab;
+  border-radius: 8px;
+  background: var(--milk);
+  color: var(--ink);
+  font-size: 21px;
+  line-height: 1;
+}
+
+.map-control:hover:not(:disabled) { background: #f6e4bf; }
+.map-reset { font-size: 13px; font-weight: 650; }
+.map-zoom-value {
+  margin-left: auto;
+  padding-right: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.land { fill: var(--sage); stroke: #728765; stroke-width: 1.5; stroke-linejoin: round; paint-order: stroke fill; }
 .map-marker { cursor: pointer; }
 .marker-dot { fill: var(--ink); stroke: #fffaf0; stroke-width: 2.5; }
 .map-marker:is(:hover, :focus-visible, .active) .marker-dot { fill: #a8660d; }

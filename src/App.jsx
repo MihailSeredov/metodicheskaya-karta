@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import bridge from "@vkontakte/vk-bridge";
 import AdminPanel from "./AdminPanel.jsx";
 import Icon from "./Icon.jsx";
+import RussiaMap from "./RussiaMap.jsx";
 import atmosphere from "./assets/atmosphere-workspace.jpg";
 import "./App.css";
 
@@ -257,22 +258,10 @@ function App() {
     });
   }, [materials, selectedCity, search]);
 
-  // Нажатие на контур карты
-  function handleMapClick(event) {
+  function handleMapPoint(point) {
     if (!canAdd || submitting.current) return;
-
     setCityError("");
-    const svg = event.currentTarget.ownerSVGElement;
-    const rect = svg.getBoundingClientRect();
-
-    const x = Math.round(
-      ((event.clientX - rect.left) / rect.width) * 960
-    );
-    const y = Math.round(
-      ((event.clientY - rect.top) / rect.height) * 410
-    );
-
-    setPendingCityPoint({ x, y });
+    setPendingCityPoint(point);
     setNewCityName("");
   }
 
@@ -534,112 +523,14 @@ function App() {
               </span>
             </div>
 
-            <div className="map-wrap">
-              <svg
-                className="russia-map"
-                viewBox="0 0 960 410"
-                role="img"
-                aria-label="Схематичная карта России"
-              >
-                <defs>
-                  <pattern
-                    id="mapDots"
-                    width="18"
-                    height="18"
-                    patternUnits="userSpaceOnUse"
-                  >
-                    <circle
-                      cx="2"
-                      cy="2"
-                      r="1"
-                      fill="#c5ac85"
-                    />
-                  </pattern>
-                </defs>
-
-                <rect
-                  width="960"
-                  height="410"
-                  fill="url(#mapDots)"
-                />
-
-                <polygon
-                  className="land"
-                  style={{ cursor: writesDisabled ? "default" : "crosshair" }}
-                  onClick={handleMapClick}
-                  points="50,160 85,120 130,105 170,75 225,90 265,75 315,100 365,92 410,112 455,105 500,125 550,115 600,140 650,130 695,150 740,160 785,180 840,175 905,200 930,225 900,250 855,258 835,285 790,295 755,325 710,310 665,340 620,325 575,345 530,315 485,325 440,295 395,305 355,280 310,295 270,265 225,275 190,250 150,260 120,225 80,220 55,190"
-                />
-
-                {cities.map((city) => {
-                  const active = selectedCity === city.id;
-
-                  return (
-                    <g
-                      key={city.id}
-                      className={`map-marker ${active ? "active" : ""}`}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        selectCity(city.id);
-                      }}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`Материалы города ${city.name}`}
-                      onKeyDown={(event) => {
-                        if (
-                          event.key === "Enter" ||
-                          event.key === " "
-                        ) {
-                          event.preventDefault();
-                          selectCity(city.id);
-                        }
-                      }}
-                    >
-                      {active && (
-                        <circle
-                          cx={city.x}
-                          cy={city.y}
-                          r="15"
-                          className="marker-halo"
-                        />
-                      )}
-
-                      <circle
-                        cx={city.x}
-                        cy={city.y}
-                        r={active ? 7 : 5}
-                        className="marker-dot"
-                      />
-
-                      <text
-                        x={city.x}
-                        y={city.y - 13}
-                        textAnchor="middle"
-                        className="marker-label"
-                      >
-                        {city.name}
-                      </text>
-                    </g>
-                  );
-                })}
-
-                {pendingCityPoint && (
-                  <g className="map-marker active">
-                    <circle
-                      cx={pendingCityPoint.x}
-                      cy={pendingCityPoint.y}
-                      r="14"
-                      className="marker-halo"
-                    />
-                    <circle
-                      cx={pendingCityPoint.x}
-                      cy={pendingCityPoint.y}
-                      r="6"
-                      className="marker-dot"
-                    />
-                  </g>
-                )}
-              </svg>
-            </div>
+            <RussiaMap
+              cities={cities}
+              selectedCity={selectedCity}
+              pendingCityPoint={pendingCityPoint}
+              writesDisabled={writesDisabled}
+              onSelect={selectCity}
+              onAddPoint={handleMapPoint}
+            />
 
             {pendingCityPoint && (
               <form
@@ -690,7 +581,7 @@ function App() {
               <span className="legend-dot" />
               Выбранный город
               <span className="legend-note">
-                Карта пока схематичная
+                Контур: Natural Earth
               </span>
             </div>
 
