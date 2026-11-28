@@ -2,6 +2,39 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import bridge from "@vkontakte/vk-bridge";
 import "./App.css";
 
+const expiredSession = {
+  status: "expired",
+  message: "Сессия завершилась. Откройте приложение заново через ВКонтакте.",
+};
+let bridgeInitialization;
+
+function initializeBridge() {
+  if (!bridgeInitialization) {
+    let timeout;
+    const deadline = new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error("ВКонтакте не ответил на запрос инициализации.")), 10_000);
+    });
+    bridgeInitialization = Promise.race([bridge.send("VKWebAppInit"), deadline])
+      .then(({ result }) => {
+        if (!result) throw new Error("Не удалось инициализировать VK Bridge.");
+      })
+      .finally(() => clearTimeout(timeout));
+  }
+  return bridgeInitialization;
+}
+
+function externalUrl(value) {
+  try {
+    const url = new URL(value);
+    if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
+      return url.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 
 
 async function requestApi(path, { body, token, signal } = {}) {
@@ -15,6 +48,7 @@ async function requestApi(path, { body, token, signal } = {}) {
       },
       body: body ? JSON.stringify(body) : undefined,
       signal,
+      referrerPolicy: "no-referrer",
     });
   } catch {
     throw new Error("Не удалось подключиться к серверу.");
@@ -101,15 +135,17 @@ function App() {
       }
 
       try {
-        await bridge.send("VKWebAppInit");
+        await initializeBridge();
         if (controller.signal.aborted) return;
-        const { token, user } = await requestApi("/api/auth/vk", {
+        const { token, user, expiresIn } = await requestApi("/api/auth/vk", {
           body: { launchParams },
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
-        if (!token || !user) throw new Error("Сервер не вернул данные сессии.");
-        setAuthInfo({ status: "authenticated", token, user });
+        if (!token || !user || !Number.isSafeInteger(expiresIn) || expiresIn <= 0) {
+          throw new Error("Сервер не вернул данные сессии.");
+        }
+        setAuthInfo({ status: "authenticated", token, user, expiresAt: Date.now() + expiresIn * 1000 });
       } catch (error) {
         if (!controller.signal.aborted) {
           setAuthInfo({ status: "error", message: error.message || "Ошибка авторизации VK." });
@@ -120,6 +156,13 @@ function App() {
     loginWithVK();
     return () => controller.abort();
   }, []);
+
+  const { expiresAt } = authInfo;
+  useEffect(() => {
+    if (!expiresAt) return;
+    const timer = setTimeout(() => setAuthInfo(expiredSession), Math.max(0, expiresAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [expiresAt]);
 
   const catalogReady = !catalog.loading && !catalog.error;
   const canAdd = Boolean(authInfo.token) && catalogReady;
@@ -135,6 +178,11 @@ function App() {
   async function submit(path, body, kind, setError, onSuccess) {
     if (!canAdd || submitting.current) return;
 
+    if (Date.now() >= authInfo.expiresAt) {
+      setAuthInfo(expiredSession);
+      return;
+    }
+
     submitting.current = true;
     setSubmission(kind);
     setError("");
@@ -144,10 +192,7 @@ function App() {
       onSuccess(data);
     } catch (error) {
       if (error.status === 401) {
-        setAuthInfo({
-          status: "expired",
-          message: "Сессия завершилась. Откройте приложение заново через ВКонтакте.",
-        });
+        setAuthInfo(expiredSession);
       }
       setError(error.message);
     } finally {
@@ -633,26 +678,27 @@ function App() {
             />
 
             <div className="materials-list">
-              {cityMaterials.map((item) => (
-                <article className="material-item" key={item.id}>
-                  <span className="material-tag">{selectedCityName}</span>
-                  <h3>{item.title}</h3>
-                  <p>
-                    {item.description || "Описание не добавлено."}
-                  </p>
+              {cityMaterials.map((item) => {
+                const url = externalUrl(item.url);
+                return (
+                  <article className="material-item" key={item.id}>
+                    <span className="material-tag">{selectedCityName}</span>
+                    <h3>{item.title}</h3>
+                    <p>
+                      {item.description || "Описание не добавлено."}
+                    </p>
 
-                  <div className="material-footer">
-                    <span>Автор: {item.author}</span>
-                    <a
-                      href={item.url}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      Открыть материал ↗
-                    </a>
-                  </div>
-                </article>
-              ))}
+                    <div className="material-footer">
+                      <span>Автор: {item.author}</span>
+                      {url && (
+                        <a href={url} target="_blank" rel="noopener noreferrer">
+                          Открыть материал ↗
+                        </a>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
 
               {catalogReady && cityMaterials.length === 0 && (
                 <div className="empty-state">

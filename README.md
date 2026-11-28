@@ -1,16 +1,27 @@
-# React + Vite
+# Методическая карта педагогов России
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+## Локальный запуск
 
-Currently, two official plugins are available:
+1. Установите зависимости командой `npm.cmd ci` в корне проекта и `npm.cmd --prefix server ci` для API.
+2. Скопируйте `server/.env.example` в `server/.env`. Введите `VK_APP_ID` и защищённый ключ `VK_PROTECTED_KEY` из настроек VK Mini Apps. Для `SESSION_SECRET` сгенерируйте отдельное случайное значение, например командой `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Храните оба ключа только на сервере.
+3. В первом терминале перейдите в `server/` и выполните `node index.js`. API по умолчанию слушает порт 3001, а файл SQLite создаётся в рабочей папке процесса.
+4. Во втором терминале из корня выполните `npm.cmd run dev`. Vite проксирует `/api` на `127.0.0.1:3001`. В обычном браузере доступен публичный просмотр. Вход и запись через VK проверяйте в согласованном тестовом окружении VK Mini Apps.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+### Настройки API
 
-## React Compiler
+- `ADMIN_VK_IDS` — начальные VK ID администраторов, разделённые запятыми. Сервер применяет список при пустой таблице администраторов. После инициализации права определяются по SQLite и вступают в силу с ближайшего запроса.
+- `CORS_ORIGINS` — список точных origin фронтенда через запятую, например `https://mini-app.example`. Для Vite-прокси и размещения клиента и API на одном origin оставьте пустым. Страница приложения в iframe отправляет origin своего хоста. Публичные GET остаются доступны независимо от авторизации.
+- `TRUSTED_PROXIES` — IP-адреса или CIDR доверенных обратных прокси через запятую. Оставьте пустым при прямом подключении. При работе за прокси настройте перезапись входящих заголовков пересылки на границе и ограничьте прямой доступ к API.
+- `PORT` — порт API. Для локального Vite-прокси используйте 3001.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+### Авторизация
 
-## Expanding the Oxlint configuration
+Сервер принимает подписанные параметры запуска возрастом до 300 секунд по `vk_ts`. Допуск для часов, идущих вперёд, составляет 30 секунд. Это политика приложения. JWT подписывается HS256, действует 8 часов и хранится в памяти страницы. После истечения сессии откройте приложение заново через ВКонтакте.
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+Лимиты на минутное окно — 15 запросов входа на IP, 120 запросов записи на IP и 30 запросов записи на авторизованный VK ID. При превышении API возвращает `429` и `Retry-After`. Счётчики хранятся в памяти процесса. Для общего лимита при нескольких экземплярах API нужен общий счётчик или ограничение на входном прокси.
+
+При публичном размещении используйте HTTPS. Исключите параметры запуска из журналов входящих URL и тела запроса авторизации из журналов API и прокси.
+
+## Проверки
+
+Из корня проекта выполните `npm.cmd --prefix server test`, `npm.cmd run lint` и `npm.cmd run build`. Тесты API запускают обычный сервер на отдельном порту с временной SQLite и отдельными тестовыми ключами.

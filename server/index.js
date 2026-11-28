@@ -1,23 +1,86 @@
 
-require("dotenv").config();
+require("dotenv").config({ quiet: true });
 
 const express = require("express");
 const cors = require("cors");
 const Database = require("better-sqlite3");
 const jwt = require("jsonwebtoken");
-const crypto = require("crypto");
+const crypto = require("node:crypto");
+const querystring = require("node:querystring");
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
 
-if (!process.env.VK_APP_ID ||
-    !process.env.VK_PROTECTED_KEY ||
-    !process.env.SESSION_SECRET) {
-  throw new Error("Заполни VK_APP_ID, VK_PROTECTED_KEY и SESSION_SECRET в .env");
+const { VK_APP_ID, VK_PROTECTED_KEY, SESSION_SECRET } = process.env;
+const SESSION_ISSUER = "methodicheskaya-karta";
+const SESSION_ALGORITHM = "HS256";
+const SESSION_SECONDS = 8 * 60 * 60;
+const VK_LAUNCH_MAX_AGE_SECONDS = 300;
+const VK_CLOCK_SKEW_SECONDS = 30;
+
+function validVkId(value) {
+  return typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value);
 }
 
-app.use(cors({ origin: "http://localhost:5173" }));
-app.use(express.json({ limit: "50kb" }));
+function commaSeparated(value) {
+  return (value || "").split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+if (!validVkId(VK_APP_ID) || !VK_PROTECTED_KEY ||
+    !SESSION_SECRET || Buffer.byteLength(SESSION_SECRET) < 32 ||
+    SESSION_SECRET === VK_PROTECTED_KEY) {
+  throw new Error("Укажите VK_APP_ID, VK_PROTECTED_KEY и отдельный SESSION_SECRET длиной не менее 32 байт.");
+}
+
+const allowedOrigins = commaSeparated(process.env.CORS_ORIGINS);
+for (const origin of allowedOrigins) {
+  const url = URL.canParse(origin) ? new URL(origin) : null;
+  if (!url || !["http:", "https:"].includes(url.protocol) || url.origin !== origin) {
+    throw new Error("CORS_ORIGINS должен содержать точные HTTP(S) origin через запятую.");
+  }
+}
+
+const trustedProxies = commaSeparated(process.env.TRUSTED_PROXIES);
+if (trustedProxies.length) app.set("trust proxy", trustedProxies);
+app.disable("x-powered-by");
+app.set("json escape", true);
+app.use(cors({
+  origin: allowedOrigins,
+  methods: ["GET", "POST", "DELETE"],
+  allowedHeaders: ["Authorization", "Content-Type"],
+  exposedHeaders: ["Retry-After"],
+}));
+app.use("/api", (req, res, next) => {
+  res.set("X-Content-Type-Options", "nosniff");
+  next();
+});
+
+function rateLimit(limit, keyFor) {
+  const entries = new Map();
+  const windowMs = 60_000;
+  let resetAt = 0;
+
+  return (req, res, next) => {
+    const now = Date.now();
+    if (now >= resetAt) {
+      entries.clear();
+      resetAt = now + windowMs;
+    }
+    const key = keyFor(req);
+    const count = entries.get(key) || 0;
+    if (count >= limit || (!count && entries.size >= 10_000)) {
+      res.set("Retry-After", String(Math.ceil((resetAt - now) / 1000)));
+      return res.status(429).json({ error: "Слишком много запросов. Повторите позже." });
+    }
+    entries.set(key, count + 1);
+    next();
+  };
+}
+
+const limitLogin = rateLimit(15, (req) => req.ip);
+const limitWritesByIp = rateLimit(120, (req) => req.ip);
+const limitWritesByUser = rateLimit(30, (req) => req.user.vkUserId);
+const parseJson = express.json({ limit: "50kb" });
 
 const db = new Database("methodicheskaya-map.db");
 db.pragma("foreign_keys = ON");
@@ -50,18 +113,18 @@ db.exec(`
 `);
 
 // Первоначальные администраторы задаются в .env.
-const adminIds = (process.env.ADMIN_VK_IDS || "")
-  .split(",")
-  .map((id) => id.trim())
-  .filter((id) => /^\d+$/.test(id));
+const adminIds = commaSeparated(process.env.ADMIN_VK_IDS).filter(validVkId);
 
 const insertAdmin = db.prepare(
   "INSERT OR IGNORE INTO admins (vk_user_id) VALUES (?)"
 );
 
-for (const id of adminIds) {
-  insertAdmin.run(id);
-}
+const adminCount = db.prepare("SELECT COUNT(*) AS count FROM admins");
+const seedAdmins = db.transaction(() => {
+  if (adminCount.get().count) return;
+  for (const id of adminIds) insertAdmin.run(id);
+});
+seedAdmins.immediate();
 
 // Проверяем подпись параметров запуска VK Mini Apps.
 function verifyLaunchParams(rawParams) {
@@ -69,69 +132,74 @@ function verifyLaunchParams(rawParams) {
     return null;
   }
 
-  const params = new URLSearchParams(rawParams.replace(/^\?/, ""));
+  const params = new URLSearchParams(rawParams);
   const sign = params.get("sign");
-  const appId = params.get("vk_app_id");
-  const userId = params.get("vk_user_id");
-
-  if (!sign || appId !== process.env.VK_APP_ID ||
-      !userId || !/^\d+$/.test(userId)) {
+  if (params.getAll("sign").length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(sign || "")) {
     return null;
   }
 
-  
-    
-const signedParams = [...params.entries()]
-  .filter(([key]) => key.startsWith("vk_"))
-  .sort(([a], [b]) => a.localeCompare(b))
-  .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
-  .join("&");
+  const signed = new URLSearchParams();
+  for (const [key, value] of params) {
+    if (!key.startsWith("vk_")) continue;
+    if (signed.has(key)) return null;
+    signed.append(key, value);
+  }
 
-
-
-  const expected = crypto
-    .createHmac("sha256", process.env.VK_PROTECTED_KEY)
-    .update(signedParams)
-    .digest("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-
-  const a = Buffer.from(sign);
-  const b = Buffer.from(expected);
-
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+  const userId = signed.get("vk_user_id");
+  const timestamp = signed.get("vk_ts");
+  if (signed.get("vk_app_id") !== VK_APP_ID || !validVkId(userId) ||
+      !/^[1-9][0-9]{0,15}$/.test(timestamp || "")) {
     return null;
+  }
+
+  const expected = crypto.createHmac("sha256", VK_PROTECTED_KEY)
+    .update(querystring.stringify(Object.fromEntries(
+      [...signed].sort(([a], [b]) => a.localeCompare(b, "en")),
+    )))
+    .digest("base64url");
+  if (!crypto.timingSafeEqual(Buffer.from(sign), Buffer.from(expected))) return null;
+
+  const age = Math.floor(Date.now() / 1000) - Number(timestamp);
+  if (age > VK_LAUNCH_MAX_AGE_SECONDS || age < -VK_CLOCK_SKEW_SECONDS) {
+    return { expired: true };
   }
 
   return { userId };
 }
 
+const selectAdmin = db.prepare("SELECT 1 FROM admins WHERE vk_user_id = ?");
+
+function getUser(vkUserId) {
+  return { vkUserId, isAdmin: Boolean(selectAdmin.get(vkUserId)) };
+}
+
 function authenticate(req, res, next) {
-  const header = req.headers.authorization || "";
-  const token = header.startsWith("Bearer ")
-    ? header.slice(7)
-    : "";
+  res.set("Cache-Control", "no-store");
+  const token = /^Bearer ([^\s]+)$/i.exec(req.get("Authorization") || "")?.[1];
+  let payload;
 
   try {
-    const payload = jwt.verify(token, process.env.SESSION_SECRET);
-
-    if (!/^\d+$/.test(String(payload.vkUserId))) {
-      return res.status(401).json({ error: "Недействительная сессия" });
+    payload = jwt.verify(token, SESSION_SECRET, {
+      algorithms: [SESSION_ALGORITHM],
+      issuer: SESSION_ISSUER,
+      maxAge: SESSION_SECONDS,
+    });
+  } catch (error) {
+    if (error.name === "TokenExpiredError") {
+      return res.status(401).json({ code: "SESSION_EXPIRED", error: "Сессия завершилась. Откройте приложение заново через ВКонтакте." });
     }
-
-    req.user = {
-      vkUserId: String(payload.vkUserId),
-      isAdmin: Boolean(
-        db.prepare("SELECT 1 FROM admins WHERE vk_user_id = ?")
-          .get(String(payload.vkUserId))
-      ),
-    };
-
-    next();
-  } catch {
     return res.status(401).json({ error: "Войдите через ВКонтакте" });
   }
+
+  if (!validVkId(payload.vkUserId) || !Number.isInteger(payload.iat) ||
+      !Number.isInteger(payload.exp) || payload.exp <= payload.iat ||
+      payload.exp - payload.iat > SESSION_SECONDS ||
+      payload.iat > Math.floor(Date.now() / 1000)) {
+    return res.status(401).json({ error: "Недействительная сессия" });
+  }
+
+  req.user = getUser(payload.vkUserId);
+  next();
 }
 
 function requireAdmin(req, res, next) {
@@ -142,12 +210,19 @@ function requireAdmin(req, res, next) {
 }
 
 function validHttpUrl(value) {
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" || url.protocol === "http:";
-  } catch {
+  // oxlint-disable-next-line eslint/no-control-regex -- URL parsing strips some control characters.
+  if (typeof value !== "string" || value.length > 2048 || /[\u0000-\u001f\u007f]/.test(value)) {
     return false;
   }
+
+  const url = URL.canParse(value.trim()) ? new URL(value.trim()) : null;
+  return Boolean(url && ["http:", "https:"].includes(url.protocol) &&
+    !url.username && !url.password);
+}
+
+function parseRowId(value) {
+  if (typeof value === "string" && /^[1-9][0-9]*$/.test(value)) value = Number(value);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
 app.get("/api/health", (req, res) => {
@@ -155,7 +230,8 @@ app.get("/api/health", (req, res) => {
 });
 
 // Обмен подписанных параметров VK на короткую серверную сессию.
-app.post("/api/auth/vk", (req, res) => {
+app.post("/api/auth/vk", limitLogin, parseJson, (req, res) => {
+  res.set("Cache-Control", "no-store");
   const launch = verifyLaunchParams(req.body?.launchParams);
 
   if (!launch) {
@@ -164,22 +240,20 @@ app.post("/api/auth/vk", (req, res) => {
     });
   }
 
-  const token = jwt.sign(
-    { vkUserId: launch.userId },
-    process.env.SESSION_SECRET,
-    { expiresIn: "8h", issuer: "methodicheskaya-karta" }
-  );
+  if (launch.expired) {
+    return res.status(401).json({
+      code: "VK_LAUNCH_EXPIRED",
+      error: "Срок действия параметров запуска истёк. Откройте приложение заново через ВКонтакте.",
+    });
+  }
 
-  res.json({
-    token,
-    user: {
-      vkUserId: launch.userId,
-      isAdmin: Boolean(
-        db.prepare("SELECT 1 FROM admins WHERE vk_user_id = ?")
-          .get(launch.userId)
-      ),
-    },
+  const token = jwt.sign({ vkUserId: launch.userId }, SESSION_SECRET, {
+    algorithm: SESSION_ALGORITHM,
+    issuer: SESSION_ISSUER,
+    expiresIn: SESSION_SECONDS,
   });
+
+  res.json({ token, user: getUser(launch.userId), expiresIn: SESSION_SECONDS });
 });
 
 app.get("/api/me", authenticate, (req, res) => {
@@ -194,7 +268,7 @@ app.get("/api/cities", (req, res) => {
 });
 
 // Добавлять город может пользователь с действительной сессией VK.
-app.post("/api/cities", authenticate, (req, res) => {
+app.post("/api/cities", limitWritesByIp, authenticate, limitWritesByUser, parseJson, (req, res) => {
   const { name, x, y } = req.body || {};
 
   if (typeof name !== "string" || !name.trim() ||
@@ -223,9 +297,11 @@ app.post("/api/cities", authenticate, (req, res) => {
 });
 
 // Удалять город и его материалы может только администратор.
-app.delete("/api/cities/:id", authenticate, requireAdmin, (req, res) => {
-  const result = db.prepare("DELETE FROM cities WHERE id = ?")
-    .run(Number(req.params.id));
+app.delete("/api/cities/:id", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, (req, res) => {
+  const id = parseRowId(req.params.id);
+  if (id === null) return res.status(400).json({ error: "Неверный идентификатор" });
+
+  const result = db.prepare("DELETE FROM cities WHERE id = ?").run(id);
 
   if (!result.changes) {
     return res.status(404).json({ error: "Город не найден" });
@@ -236,7 +312,11 @@ app.delete("/api/cities/:id", authenticate, requireAdmin, (req, res) => {
 
 // Публичный просмотр материалов.
 app.get("/api/materials", (req, res) => {
-  const cityId = req.query.cityId;
+  const filter = req.query.cityId;
+  const cityId = parseRowId(filter);
+  if (filter !== undefined && cityId === null) {
+    return res.status(400).json({ error: "Неверный идентификатор города" });
+  }
 
   const query = `
     SELECT m.id, m.city_id AS cityId, c.name AS city,
@@ -249,25 +329,26 @@ app.get("/api/materials", (req, res) => {
 
   res.json(
     cityId
-      ? db.prepare(query).all(Number(cityId))
+      ? db.prepare(query).all(cityId)
       : db.prepare(query).all()
   );
 });
 
 // Добавлять материал может пользователь с действительной сессией VK.
-app.post("/api/materials", authenticate, (req, res) => {
-  const { cityId, title, author, url, description = "" } = req.body || {};
+app.post("/api/materials", limitWritesByIp, authenticate, limitWritesByUser, parseJson, (req, res) => {
+  const { title, author, url, description = "" } = req.body || {};
+  const cityId = parseRowId(req.body?.cityId);
 
-  if (!Number.isInteger(Number(cityId)) ||
+  if (cityId === null ||
       typeof title !== "string" || !title.trim() || title.length > 200 ||
       typeof author !== "string" || !author.trim() || author.length > 150 ||
-      typeof url !== "string" || !validHttpUrl(url) ||
+      !validHttpUrl(url) ||
       typeof description !== "string" || description.length > 3000) {
     return res.status(400).json({ error: "Проверьте поля материала" });
   }
 
   const city = db.prepare("SELECT id FROM cities WHERE id = ?")
-    .get(Number(cityId));
+    .get(cityId);
 
   if (!city) {
     return res.status(400).json({ error: "Сначала добавьте город" });
@@ -277,20 +358,22 @@ app.post("/api/materials", authenticate, (req, res) => {
     INSERT INTO materials (city_id, title, author, url, description, created_by)
     VALUES (?, ?, ?, ?, ?, ?)
   `).run(
-    Number(cityId), title.trim(), author.trim(), url.trim(),
+    cityId, title.trim(), author.trim(), url.trim(),
     description.trim(), req.user.vkUserId
   );
 
   res.status(201).json(
-    db.prepare("SELECT * FROM materials WHERE id = ?")
+    db.prepare("SELECT id, city_id, title, author, url, description, created_at FROM materials WHERE id = ?")
       .get(result.lastInsertRowid)
   );
 });
 
 // Удаление материала доступно только администраторам.
-app.delete("/api/materials/:id", authenticate, requireAdmin, (req, res) => {
-  const result = db.prepare("DELETE FROM materials WHERE id = ?")
-    .run(Number(req.params.id));
+app.delete("/api/materials/:id", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, (req, res) => {
+  const id = parseRowId(req.params.id);
+  if (id === null) return res.status(400).json({ error: "Неверный идентификатор" });
+
+  const result = db.prepare("DELETE FROM materials WHERE id = ?").run(id);
 
   if (!result.changes) {
     return res.status(404).json({ error: "Материал не найден" });
@@ -306,10 +389,13 @@ app.get("/api/admins", authenticate, requireAdmin, (req, res) => {
   ).all());
 });
 
-app.post("/api/admins", authenticate, requireAdmin, (req, res) => {
-  const id = String(req.body?.vkUserId || "");
+app.post("/api/admins", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, parseJson, (req, res) => {
+  const suppliedId = req.body?.vkUserId;
+  const id = typeof suppliedId === "number" && Number.isSafeInteger(suppliedId)
+    ? String(suppliedId)
+    : suppliedId;
 
-  if (!/^\d+$/.test(id)) {
+  if (!validVkId(id)) {
     return res.status(400).json({ error: "Укажите числовой VK ID" });
   }
 
@@ -317,25 +403,31 @@ app.post("/api/admins", authenticate, requireAdmin, (req, res) => {
   res.status(201).json({ ok: true });
 });
 
-app.delete("/api/admins/:vkUserId", authenticate, requireAdmin, (req, res) => {
-  const id = String(req.params.vkUserId);
+const deleteAdmin = db.transaction((id) => {
+  if (adminCount.get().count <= 1) return false;
+  db.prepare("DELETE FROM admins WHERE vk_user_id = ?").run(id);
+  return true;
+});
 
-  if (!/^\d+$/.test(id)) {
+app.delete("/api/admins/:vkUserId", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, (req, res) => {
+  const id = req.params.vkUserId;
+
+  if (!validVkId(id)) {
     return res.status(400).json({ error: "Неверный VK ID" });
   }
 
-  const count = db.prepare("SELECT COUNT(*) AS count FROM admins").get().count;
-
-  if (count <= 1) {
+  if (!deleteAdmin.immediate(id)) {
     return res.status(400).json({ error: "Нельзя удалить последнего администратора" });
   }
 
-  db.prepare("DELETE FROM admins WHERE vk_user_id = ?").run(id);
   res.json({ ok: true });
 });
 
-app.use((error, req, res, next) => {
-  console.error(error);
+app.use((error, req, res, _next) => {
+  if (error.status >= 400 && error.status < 500) {
+    return res.status(error.status).json({ error: "Некорректный запрос" });
+  }
+  console.error("Ошибка API", { method: req.method, type: error.name });
   res.status(500).json({ error: "Внутренняя ошибка сервера" });
 });
 
