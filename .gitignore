@@ -23,10 +23,6 @@ dist-ssr
 *.sln
 *.sw?
 
-server/.env
-
-
-
 # Environment variables and secrets
 .env
 .env.*
@@ -37,6 +33,9 @@ server/.env
 *.db
 *.sqlite
 *.sqlite3
+*.db-*
+*.sqlite-*
+*.sqlite3-*
 
 # Local uploads
 server/uploads/

@@ -1,40 +1,48 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import bridge from "@vkontakte/vk-bridge";
 import "./App.css";
 
 
-const initialCities = [];
-const initialMaterials = [];
+
+async function requestApi(path, { body, token, signal } = {}) {
+  let response;
+  try {
+    response = await fetch(path, {
+      method: body ? "POST" : "GET",
+      headers: {
+        ...(body && { "Content-Type": "application/json" }),
+        ...(token && { Authorization: "Bearer " + token }),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal,
+    });
+  } catch {
+    throw new Error("Не удалось подключиться к серверу.");
+  }
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = new Error(data?.error || "Ошибка API (HTTP " + response.status + ").");
+    error.status = response.status;
+    throw error;
+  }
+  if (!data) throw new Error("Сервер вернул некорректный ответ.");
+  return data;
+}
 
 function App() {
-
-
-const [authInfo, setAuthInfo] = useState({
-  status: "checking",
-  message: "Проверяем авторизацию...",
-  user: null,
-});
-
-const [authToken, setAuthToken] = useState("");
-  
-const [cities, setCities] = useState(() => {
-  try {
-    const saved = localStorage.getItem("methodicheskaya-map-cities");
-    return saved ? JSON.parse(saved) : initialCities;
-  } catch {
-    return initialCities;
-  }
-});
-
-const [materials, setMaterials] = useState(() => {
-  try {
-    const saved = localStorage.getItem("methodicheskaya-map-materials");
-    return saved ? JSON.parse(saved) : initialMaterials;
-  } catch {
-    return initialMaterials;
-  }
-});
-
+  const [authInfo, setAuthInfo] = useState({
+    status: "checking",
+    message: "Проверяем авторизацию...",
+  });
+  const [cities, setCities] = useState([]);
+  const [materials, setMaterials] = useState([]);
+  const [catalog, setCatalog] = useState({ loading: true, error: "" });
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [submission, setSubmission] = useState("");
+  const submitting = useRef(false);
+  const [cityError, setCityError] = useState("");
+  const [materialError, setMaterialError] = useState("");
   const [selectedCity, setSelectedCity] = useState("");
   const [pendingCityPoint, setPendingCityPoint] = useState(null);
   const [newCityName, setNewCityName] = useState("");
@@ -42,7 +50,7 @@ const [materials, setMaterials] = useState(() => {
   const [search, setSearch] = useState("");
 
   const [form, setForm] = useState({
-    city: "",
+    cityId: "",
     title: "",
     author: "",
     url: "",
@@ -50,99 +58,109 @@ const [materials, setMaterials] = useState(() => {
   });
 
 
-useEffect(() => {
-  try {
-    localStorage.setItem(
-      "methodicheskaya-map-cities",
-      JSON.stringify(cities)
-    );
-  } catch (error) {
-    console.error("Не удалось сохранить города:", error);
-  }
-}, [cities]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
 
-useEffect(() => {
-  try {
-    localStorage.setItem(
-      "methodicheskaya-map-materials",
-      JSON.stringify(materials)
-    );
-  } catch (error) {
-    console.error("Не удалось сохранить материалы:", error);
-  }
-}, [materials]);
-
-
-useEffect(() => {
-  let cancelled = false;
-
-  async function loginWithVK() {
-    const launchParams = window.location.search.slice(1);
-    const params = new URLSearchParams(launchParams);
-
-    if (!params.has("sign") || !params.has("vk_user_id")) {
-      setAuthInfo({
-        status: "outside-vk",
-        message: "Откройте приложение через ВКонтакте для входа.",
-        user: null,
-      });
-      return;
+    async function loadCatalog() {
+      try {
+        const [loadedCities, loadedMaterials] = await Promise.all([
+          requestApi("/api/cities", options),
+          requestApi("/api/materials", options),
+        ]);
+        if (controller.signal.aborted) return;
+        if (!Array.isArray(loadedCities) || !Array.isArray(loadedMaterials)) {
+          throw new Error("Сервер вернул некорректный список.");
+        }
+        setCities(loadedCities);
+        setMaterials(loadedMaterials);
+        setCatalog({ loading: false, error: "" });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setCatalog({ loading: false, error: error.message });
+        }
+      }
     }
 
-    try {
-      await bridge.send("VKWebAppInit");
+    loadCatalog();
+    return () => controller.abort();
+  }, [loadAttempt]);
 
-      const response = await fetch(
-        "/api/auth/vk",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ launchParams }),
-        }
-      );
+  useEffect(() => {
+    const controller = new AbortController();
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.error || "Не удалось выполнить вход."
-        );
+    async function loginWithVK() {
+      const launchParams = window.location.search.slice(1);
+      const params = new URLSearchParams(launchParams);
+      if (!params.has("sign") || !params.has("vk_user_id")) {
+        setAuthInfo({
+          status: "outside-vk",
+          message: "Откройте приложение через ВКонтакте для входа.",
+        });
+        return;
       }
 
-      if (cancelled) return;
-
-      setAuthToken(data.token);
-      setAuthInfo({
-        status: "authenticated",
-        message: "",
-        user: data.user,
-      });
-    } catch (error) {
-      if (cancelled) return;
-
-      setAuthInfo({
-        status: "error",
-        message: error.message || "Ошибка авторизации VK.",
-        user: null,
-      });
+      try {
+        await bridge.send("VKWebAppInit");
+        if (controller.signal.aborted) return;
+        const { token, user } = await requestApi("/api/auth/vk", {
+          body: { launchParams },
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (!token || !user) throw new Error("Сервер не вернул данные сессии.");
+        setAuthInfo({ status: "authenticated", token, user });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setAuthInfo({ status: "error", message: error.message || "Ошибка авторизации VK." });
+        }
+      }
     }
+
+    loginWithVK();
+    return () => controller.abort();
+  }, []);
+
+  const catalogReady = !catalog.loading && !catalog.error;
+  const canAdd = Boolean(authInfo.token) && catalogReady;
+  const writesDisabled = !canAdd || Boolean(submission);
+  const selectedCityName = cities.find((city) => city.id === selectedCity)?.name;
+
+  function selectCity(cityId) {
+    setSelectedCity(cityId);
+    setForm((previous) => ({ ...previous, cityId }));
+    setSearch("");
   }
 
-  loginWithVK();
+  async function submit(path, body, kind, setError, onSuccess) {
+    if (!canAdd || submitting.current) return;
 
-  return () => {
-    cancelled = true;
-  };
-}, []);
+    submitting.current = true;
+    setSubmission(kind);
+    setError("");
 
+    try {
+      const data = await requestApi(path, { body, token: authInfo.token });
+      onSuccess(data);
+    } catch (error) {
+      if (error.status === 401) {
+        setAuthInfo({
+          status: "expired",
+          message: "Сессия завершилась. Откройте приложение заново через ВКонтакте.",
+        });
+      }
+      setError(error.message);
+    } finally {
+      submitting.current = false;
+      setSubmission("");
+    }
+  }
 
   const cityMaterials = useMemo(() => {
     const query = search.toLowerCase().trim();
 
     return materials.filter((item) => {
-      const matchesCity = item.city === selectedCity;
+      const matchesCity = item.cityId === selectedCity;
       const text = `${item.title} ${item.author} ${item.description}`;
       return matchesCity && text.toLowerCase().includes(query);
     });
@@ -150,6 +168,9 @@ useEffect(() => {
 
   // Нажатие на контур карты
   function handleMapClick(event) {
+    if (!canAdd || submitting.current) return;
+
+    setCityError("");
     const svg = event.currentTarget.ownerSVGElement;
     const rect = svg.getBoundingClientRect();
 
@@ -170,77 +191,52 @@ useEffect(() => {
 
     const name = newCityName.trim();
 
-    if (!name || !pendingCityPoint) return;
+    if (!name || !pendingCityPoint || !canAdd || submitting.current) return;
 
-    if (
-      cities.some(
-        (city) => city.name.toLowerCase() === name.toLowerCase()
-      )
-    ) {
-      alert("Такой город уже добавлен!");
+    if (cities.some((city) => city.name.toLowerCase() === name.toLowerCase())) {
+      setCityError("Такой город уже добавлен.");
       return;
     }
 
-    const newCity = {
-      id: Date.now(),
-      name,
-      x: pendingCityPoint.x,
-      y: pendingCityPoint.y,
-    };
-
-    setCities((previous) => [...previous, newCity]);
-    setSelectedCity(name);
-    setForm((previous) => ({ ...previous, city: name }));
-    setPendingCityPoint(null);
-    setNewCityName("");
-    setSearch("");
-  }
-
-  // Изменение полей формы материала
-  function updateForm(event) {
-    const { name, value } = event.target;
-    setForm((previous) => ({ ...previous, [name]: value }));
-  }
-
-  // Добавление материала
-  function addMaterial(event) {
-    event.preventDefault();
-
-    if (!cities.some((city) => city.name === form.city)) {
-      alert("Сначала добавьте город на карту.");
-      return;
-    }
-
-    const material = {
-      ...form,
-      id: Date.now(),
-    };
-
-    setMaterials((previous) => [...previous, material]);
-    setSelectedCity(form.city);
-    setSearch("");
-    setShowForm(false);
-
-    setForm({
-      city: form.city,
-      title: "",
-      author: "",
-      url: "",
-      description: "",
+    submit("/api/cities", { name, ...pendingCityPoint }, "city", setCityError, (city) => {
+      setCities((previous) => [...previous, city]);
+      selectCity(city.id);
+      setPendingCityPoint(null);
+      setNewCityName("");
     });
   }
 
-  function openMaterialForm(cityName = selectedCity) {
-    if (cities.length === 0) {
-      alert("Сначала нажмите на контур карты и добавьте город.");
+  function updateForm(event) {
+    const { name, value } = event.target;
+    setForm((previous) => ({
+      ...previous,
+      [name]: name === "cityId" ? Number(value) : value,
+    }));
+  }
+
+  function addMaterial(event) {
+    event.preventDefault();
+    if (!canAdd || submitting.current) return;
+
+    const { cityId } = form;
+    if (!cities.some((city) => city.id === cityId)) {
+      setMaterialError("Выберите город.");
       return;
     }
 
-    setForm((previous) => ({
-      ...previous,
-      city: cityName || cities[0].name,
-    }));
+    submit("/api/materials", form, "material", setMaterialError, (material) => {
+      const { city_id: savedCityId, ...savedMaterial } = material;
+      setMaterials((previous) => [{ ...savedMaterial, cityId: savedCityId }, ...previous]);
+      selectCity(savedCityId);
+      setShowForm(false);
+      setForm({ cityId: savedCityId, title: "", author: "", url: "", description: "" });
+    });
+  }
 
+  function openMaterialForm(cityId = selectedCity) {
+    if (!canAdd || submitting.current || !cities.length) return;
+    setMaterialError("");
+    setForm((previous) => ({ ...previous, cityId: cityId || cities[0].id }));
     setShowForm(true);
   }
 
@@ -297,6 +293,7 @@ useEffect(() => {
 
           <button
             className="primary-button"
+            disabled={Boolean(submission) || (!showForm && (!canAdd || !cities.length))}
             onClick={() =>
               showForm
                 ? setShowForm(false)
@@ -306,6 +303,22 @@ useEffect(() => {
             {showForm ? "Закрыть форму" : "+ Добавить материал"}
           </button>
         </section>
+
+        {catalog.loading && <p role="status">Загружаем города и материалы…</p>}
+        {catalog.error && (
+          <div>
+            <p role="alert">Не удалось загрузить города и материалы. {catalog.error}</p>
+            <button
+              className="secondary-button"
+              onClick={() => {
+                setCatalog({ loading: true, error: "" });
+                setLoadAttempt((attempt) => attempt + 1);
+              }}
+            >
+              Повторить загрузку
+            </button>
+          </div>
+        )}
 
         {showForm && (
           <form className="material-form" onSubmit={addMaterial}>
@@ -318,8 +331,9 @@ useEffect(() => {
             <label>
               Город
               <select
-                name="city"
-                value={form.city}
+                name="cityId"
+                disabled={writesDisabled}
+                value={form.cityId}
                 onChange={updateForm}
                 required
               >
@@ -327,7 +341,7 @@ useEffect(() => {
                   Выберите город
                 </option>
                 {cities.map((city) => (
-                  <option key={city.id} value={city.name}>
+                  <option key={city.id} value={city.id}>
                     {city.name}
                   </option>
                 ))}
@@ -338,6 +352,8 @@ useEffect(() => {
               Название материала
               <input
                 name="title"
+                disabled={writesDisabled}
+                maxLength={200}
                 value={form.title}
                 onChange={updateForm}
                 placeholder="Например, игровые технологии"
@@ -349,6 +365,8 @@ useEffect(() => {
               Имя автора
               <input
                 name="author"
+                disabled={writesDisabled}
+                maxLength={150}
                 value={form.author}
                 onChange={updateForm}
                 placeholder="Имя и фамилия"
@@ -360,6 +378,7 @@ useEffect(() => {
               Ссылка на материал
               <input
                 name="url"
+                disabled={writesDisabled}
                 type="url"
                 value={form.url}
                 onChange={updateForm}
@@ -372,6 +391,8 @@ useEffect(() => {
               Описание
               <textarea
                 name="description"
+                disabled={writesDisabled}
+                maxLength={3000}
                 value={form.description}
                 onChange={updateForm}
                 placeholder="Краткое описание материала"
@@ -379,8 +400,9 @@ useEffect(() => {
               />
             </label>
 
-            <button className="primary-button" type="submit">
-              Добавить материал
+            {materialError && <p role="alert">{materialError}</p>}
+            <button className="primary-button" type="submit" disabled={writesDisabled}>
+              {submission === "material" ? "Сохраняем…" : "Добавить материал"}
             </button>
           </form>
         )}
@@ -391,11 +413,13 @@ useEffect(() => {
               <div>
                 <h2>Карта России</h2>
                 <p>
-                  Нажмите на контур карты, чтобы добавить город.
+                  {canAdd
+                    ? "Нажмите на контур карты, чтобы добавить город."
+                    : "Выберите город, чтобы посмотреть материалы."}
                 </p>
               </div>
               <span className="city-counter">
-                {cities.length} городов
+                {catalogReady ? cities.length + " городов" : "—"}
               </span>
             </div>
 
@@ -404,7 +428,7 @@ useEffect(() => {
                 className="russia-map"
                 viewBox="0 0 960 410"
                 role="img"
-                aria-label="Схематичная карта России. Нажмите на контур, чтобы добавить город."
+                aria-label="Схематичная карта России"
               >
                 <defs>
                   <pattern
@@ -430,13 +454,13 @@ useEffect(() => {
 
                 <polygon
                   className="land"
-                  style={{ cursor: "crosshair" }}
+                  style={{ cursor: writesDisabled ? "default" : "crosshair" }}
                   onClick={handleMapClick}
                   points="50,160 85,120 130,105 170,75 225,90 265,75 315,100 365,92 410,112 455,105 500,125 550,115 600,140 650,130 695,150 740,160 785,180 840,175 905,200 930,225 900,250 855,258 835,285 790,295 755,325 710,310 665,340 620,325 575,345 530,315 485,325 440,295 395,305 355,280 310,295 270,265 225,275 190,250 150,260 120,225 80,220 55,190"
                 />
 
                 {cities.map((city) => {
-                  const active = selectedCity === city.name;
+                  const active = selectedCity === city.id;
 
                   return (
                     <g
@@ -444,12 +468,7 @@ useEffect(() => {
                       className={`map-marker ${active ? "active" : ""}`}
                       onClick={(event) => {
                         event.stopPropagation();
-                        setSelectedCity(city.name);
-                        setForm((previous) => ({
-                          ...previous,
-                          city: city.name,
-                        }));
-                        setSearch("");
+                        selectCity(city.id);
                       }}
                       role="button"
                       tabIndex={0}
@@ -460,11 +479,7 @@ useEffect(() => {
                           event.key === " "
                         ) {
                           event.preventDefault();
-                          setSelectedCity(city.name);
-                          setForm((previous) => ({
-                            ...previous,
-                            city: city.name,
-                          }));
+                          selectCity(city.id);
                         }
                       }}
                     >
@@ -529,6 +544,8 @@ useEffect(() => {
                   Название города
                   <input
                     value={newCityName}
+                    maxLength={100}
+                    disabled={writesDisabled}
                     onChange={(event) =>
                       setNewCityName(event.target.value)
                     }
@@ -538,16 +555,19 @@ useEffect(() => {
                   />
                 </label>
 
+                {cityError && <p role="alert">{cityError}</p>}
                 <button
                   className="primary-button"
                   type="submit"
+                  disabled={writesDisabled}
                 >
-                  Добавить город
+                  {submission === "city" ? "Сохраняем…" : "Добавить город"}
                 </button>
 
                 <button
                   className="secondary-button"
                   type="button"
+                  disabled={submission === "city"}
                   onClick={() => setPendingCityPoint(null)}
                 >
                   Отмена
@@ -568,32 +588,27 @@ useEffect(() => {
                 <button
                   key={city.id}
                   className={`city-chip ${
-                    selectedCity === city.name ? "selected" : ""
+                    selectedCity === city.id ? "selected" : ""
                   }`}
                   onClick={() => {
-                    setSelectedCity(city.name);
-                    setForm((previous) => ({
-                      ...previous,
-                      city: city.name,
-                    }));
-                    setSearch("");
+                    selectCity(city.id);
                   }}
                 >
                   {city.name}
                   <span>
                     {
                       materials.filter(
-                        (item) => item.city === city.name
+                        (item) => item.cityId === city.id
                       ).length
                     }
                   </span>
                 </button>
               ))}
 
-              {cities.length === 0 && (
+              {catalogReady && cities.length === 0 && (
                 <p className="demo-note">
-                  Городов пока нет. Нажмите на контур карты,
-                  чтобы добавить первый город.
+                  Городов пока нет.
+                  {canAdd && " Нажмите на контур карты, чтобы добавить первый город."}
                 </p>
               )}
             </div>
@@ -603,8 +618,8 @@ useEffect(() => {
             <div className="section-heading">
               <div>
                 <p className="eyebrow">МАТЕРИАЛЫ ГОРОДА</p>
-                <h2>{selectedCity || "Выберите город"}</h2>
-                <p>{cityMaterials.length} материалов</p>
+                <h2>{selectedCityName || "Выберите город"}</h2>
+                {catalogReady && <p>{cityMaterials.length} материалов</p>}
               </div>
               <span className="city-icon">⌖</span>
             </div>
@@ -620,7 +635,7 @@ useEffect(() => {
             <div className="materials-list">
               {cityMaterials.map((item) => (
                 <article className="material-item" key={item.id}>
-                  <span className="material-tag">{item.city}</span>
+                  <span className="material-tag">{selectedCityName}</span>
                   <h3>{item.title}</h3>
                   <p>
                     {item.description || "Описание не добавлено."}
@@ -639,23 +654,22 @@ useEffect(() => {
                 </article>
               ))}
 
-              {cityMaterials.length === 0 && (
+              {catalogReady && cityMaterials.length === 0 && (
                 <div className="empty-state">
                   <span className="empty-icon">⌖</span>
                   <h3>
                     {selectedCity
-                      ? "Пока нет материалов"
+                      ? (search.trim() ? "Ничего не найдено" : "Пока нет материалов")
                       : "Выберите город на карте"}
                   </h3>
-                  <p>
-                    {selectedCity
-                      ? "Добавьте первую публикацию для этого города."
-                      : "Нажмите на контур карты, добавьте город и затем прикрепите материалы."}
-                  </p>
+                  {!selectedCity && canAdd && (
+                    <p>Чтобы добавить город, нажмите на контур карты.</p>
+                  )}
 
-                  {selectedCity && (
+                  {selectedCity && canAdd && !search.trim() && (
                     <button
                       className="secondary-button"
+                      disabled={writesDisabled}
                       onClick={() => openMaterialForm(selectedCity)}
                     >
                       Добавить материал
@@ -664,10 +678,6 @@ useEffect(() => {
                 </div>
               )}
             </div>
-
-            <p className="demo-note">
-              Прототип. Данные пока не сохраняются после перезагрузки.
-            </p>
           </section>
         </div>
 
