@@ -22,7 +22,7 @@ function zoom(transform, factor, from, to = from) {
   return { scale, x: to.x - anchor.x * scale, y: to.y - anchor.y * scale };
 }
 
-export default function RussiaMap({ cities, selectedCity, pendingCityPoint, writesDisabled, onSelect, onAddPoint }) {
+export default function RussiaMap({ cities, selectedCity, pendingCityPoint, focusPoint, writesDisabled, onSelect, onAddPoint }) {
   const svg = useRef(null);
   const mapLayer = useRef(null);
   const camera = useRef(HOME);
@@ -32,14 +32,24 @@ export default function RussiaMap({ cities, selectedCity, pendingCityPoint, writ
   const [isMoving, setIsMoving] = useState(false);
 
   function updateView({ x, y, scale }) {
-    const next = {
-      x: clamp(x, WIDTH * (1 - scale), 0),
-      y: clamp(y, HEIGHT * (1 - scale), 0),
+    // At zoom, even a point on the edge of the SVG can occupy the center.
+    const next = scale === 1 ? HOME : {
+      x: clamp(x, WIDTH / 2 - WIDTH * scale, WIDTH / 2),
+      y: clamp(y, HEIGHT / 2 - HEIGHT * scale, HEIGHT / 2),
       scale,
     };
     camera.current = next;
     setView(next);
   }
+
+  useEffect(() => {
+    if (!focusPoint) return;
+    const scale = 2.5;
+    const frame = requestAnimationFrame(() => {
+      updateView({ scale, x: WIDTH / 2 - focusPoint.x * scale, y: HEIGHT / 2 - focusPoint.y * scale });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusPoint]);
 
   function svgPoint(event) {
     return new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.current.getScreenCTM().inverse());
@@ -171,7 +181,7 @@ export default function RussiaMap({ cities, selectedCity, pendingCityPoint, writ
                 }}
                 role="button"
                 tabIndex={0}
-                aria-label={`Материалы города ${city.name}`}
+                aria-label={["Материалы города " + city.name, city.region].filter(Boolean).join(", ")}
                 aria-pressed={active}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") {

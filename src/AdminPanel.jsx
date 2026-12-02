@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
+import PlaceSearch from "./PlaceSearch.jsx";
+import { placeLabel } from "./place-label.js";
+import RussiaMap from "./RussiaMap.jsx";
 
 const sections = [
   ["cities", "Города", "pin"],
@@ -7,8 +10,9 @@ const sections = [
   ["admins", "Администраторы", "notebook"],
 ];
 
-function Editor({ entity, record, cities, busy, onSave, onCancel }) {
+function Editor({ entity, record, cities, busy, onSave, onCancel, requestApi, token, matchWarning, onNewPlace }) {
   const formRef = useRef(null);
+  const [chosenPlace, setChosenPlace] = useState(null);
   useEffect(() => { formRef.current?.focus(); }, []);
   const cityFields = [
     ["name", "Название города", 100],
@@ -23,6 +27,10 @@ function Editor({ entity, record, cities, busy, onSave, onCancel }) {
 
   function submit(event) {
     event.preventDefault();
+    if (chosenPlace) {
+      onSave({ geonamesId: chosenPlace.id, confirmExistingName: matchWarning === chosenPlace.id });
+      return;
+    }
     const values = Object.fromEntries(new FormData(event.currentTarget));
     if (entity === "cities") {
       values.x = Number(values.x);
@@ -37,7 +45,26 @@ function Editor({ entity, record, cities, busy, onSave, onCancel }) {
     <form className="material-form admin-form" ref={formRef} tabIndex={-1} onSubmit={submit}>
       <fieldset disabled={busy}>
         <legend>Редактирование {entity === "cities" ? "города" : "публикации"}</legend>
-        {(entity === "cities" ? cityFields : materialFields).map(([name, label, limit]) => {
+        {entity === "cities" && (
+          <div className="place-picker">
+            <PlaceSearch requestApi={requestApi} token={token} disabled={busy}
+              onSelect={(place) => {
+                setChosenPlace(place);
+                onNewPlace();
+              }} />
+            {chosenPlace && (
+              <>
+                <p className="place-edit-summary">Новое положение: <strong>{placeLabel(chosenPlace)}</strong></p>
+                <RussiaMap cities={[]} pendingCityPoint={chosenPlace} focusPoint={chosenPlace} writesDisabled />
+                <button className="secondary-button" type="button" onClick={() => {
+                  setChosenPlace(null);
+                  onNewPlace();
+                }}>Вернуться к ручным координатам</button>
+              </>
+            )}
+          </div>
+        )}
+        {!chosenPlace && (entity === "cities" ? cityFields : materialFields).map(([name, label, limit]) => {
           const coordinate = name === "x" || name === "y";
           return (
             <label key={name}>
@@ -60,7 +87,7 @@ function Editor({ entity, record, cities, busy, onSave, onCancel }) {
             <label>
               Город
               <select name="cityId" defaultValue={record.cityId} required>
-                {cities.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                {cities.map((city) => <option key={city.id} value={city.id}>{placeLabel(city)}</option>)}
               </select>
             </label>
             <label>
@@ -70,7 +97,9 @@ function Editor({ entity, record, cities, busy, onSave, onCancel }) {
           </>
         )}
         <div className="admin-actions">
-          <button className="primary-button" type="submit">Сохранить</button>
+          <button className="primary-button" type="submit">
+            {chosenPlace ? (matchWarning === chosenPlace.id ? "Сохранить как отдельный пункт" : "Подтвердить новое положение") : "Сохранить"}
+          </button>
           <button className="secondary-button" type="button" onClick={onCancel}>Отмена</button>
         </div>
       </fieldset>
@@ -160,7 +189,7 @@ export default function AdminPanel({
           setConfirmation(null);
           reloadCatalog();
         }
-        setFeedback({ error: true, message: error.message });
+        setFeedback({ error: true, message: error.message, match: error.code === "POSSIBLE_MANUAL_MATCH" ? body?.geonamesId : null });
       }
     } finally {
       writing.current = false;
@@ -168,7 +197,7 @@ export default function AdminPanel({
     }
   }
 
-  const cityNames = new Map(cities.map(({ id, name }) => [id, name]));
+  const cityNames = new Map(cities.map((city) => [city.id, placeLabel(city)]));
   const materialCounts = new Map();
   for (const { cityId } of materials) {
     materialCounts.set(cityId, (materialCounts.get(cityId) || 0) + 1);
@@ -177,7 +206,7 @@ export default function AdminPanel({
   const query = search.trim().toLowerCase();
   const records = (section === "cities" ? cities : materials).filter((record) =>
     (section === "cities"
-      ? record.name
+      ? placeLabel(record)
       : [record.title, record.author, record.description, record.url, cityNames.get(record.cityId)].join(" ")
     ).toLowerCase().includes(query),
   );
@@ -277,6 +306,10 @@ export default function AdminPanel({
                   record={editor}
                   cities={cities}
                   busy={busy}
+                  token={token}
+                  requestApi={requestApi}
+                  matchWarning={feedback?.match}
+                  onNewPlace={() => setFeedback(null)}
                   onCancel={() => setEditor(null)}
                   onSave={(body) => mutate("/api/" + section + "/" + editor.id, "PUT", body,
                     "Изменения сохранены.", (record) => onCatalogChange(section, "update", record))}
@@ -288,6 +321,7 @@ export default function AdminPanel({
                   <li className="material-item admin-row" key={record.id}>
                     <div>
                       <strong>{record.name || record.title}</strong>
+                      {section === "cities" && record.region && <p>{record.region}</p>}
                       <p>{section === "cities"
                         ? `X: ${record.x}, Y: ${record.y} · Материалов: ${materialCounts.get(record.id) || 0}`
                         : `${record.author} · ${cityNames.get(record.cityId) || ""}`}</p>

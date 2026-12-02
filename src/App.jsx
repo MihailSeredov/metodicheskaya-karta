@@ -3,6 +3,8 @@ import bridge from "@vkontakte/vk-bridge";
 import AdminPanel from "./AdminPanel.jsx";
 import Icon from "./Icon.jsx";
 import RussiaMap from "./RussiaMap.jsx";
+import PlaceSearch from "./PlaceSearch.jsx";
+import { placeLabel } from "./place-label.js";
 import atmosphere from "./assets/atmosphere-workspace.jpg";
 import "./App.css";
 
@@ -86,6 +88,11 @@ function App() {
   const [cityError, setCityError] = useState("");
   const [materialError, setMaterialError] = useState("");
   const [selectedCity, setSelectedCity] = useState("");
+  const [cityQuery, setCityQuery] = useState("");
+  const [focusPoint, setFocusPoint] = useState(null);
+  const [cityMode, setCityMode] = useState("search");
+  const [geoPlace, setGeoPlace] = useState(null);
+  const [confirmMatch, setConfirmMatch] = useState(false);
   const [pendingCityPoint, setPendingCityPoint] = useState(null);
   const [newCityName, setNewCityName] = useState("");
   const [showForm, setShowForm] = useState(false);
@@ -214,7 +221,12 @@ function App() {
   const catalogReady = !catalog.loading && !catalog.error;
   const canAdd = Boolean(authInfo.token) && catalogReady;
   const writesDisabled = !canAdd || Boolean(submission);
-  const selectedCityName = cities.find((city) => city.id === selectedCity)?.name;
+  const selectedCityRecord = cities.find((city) => city.id === selectedCity);
+  const selectedCityName = selectedCityRecord?.name;
+  const normalizeCityQuery = (text) => text.normalize("NFC").trim().toLowerCase().replaceAll("ё", "е");
+  const visibleCities = cities.filter((city) =>
+    normalizeCityQuery(placeLabel(city)).includes(normalizeCityQuery(cityQuery)),
+  );
 
   function selectCity(cityId) {
     setSelectedCity(cityId);
@@ -222,7 +234,12 @@ function App() {
     setSearch("");
   }
 
-  async function submit(path, body, kind, setError, onSuccess) {
+  function focusSavedCity(city) {
+    selectCity(city.id);
+    setFocusPoint({ x: city.x, y: city.y });
+  }
+
+  async function submit(path, body, kind, setError, onSuccess, onError) {
     if (!canAdd || submitting.current) return;
 
     if (Date.now() >= authInfo.expiresAt) {
@@ -242,6 +259,7 @@ function App() {
         setAuthInfo(expiredSession);
       }
       setError(error.message);
+      onError?.(error);
     } finally {
       submitting.current = false;
       setSubmission("");
@@ -258,32 +276,43 @@ function App() {
     });
   }, [materials, selectedCity, search]);
 
-  function handleMapPoint(point) {
-    if (!canAdd || submitting.current) return;
-    setCityError("");
-    setPendingCityPoint(point);
+  function clearPlace() {
+    setGeoPlace(null);
+    setConfirmMatch(false);
+    setPendingCityPoint(null);
     setNewCityName("");
+    setCityError("");
   }
 
-  // Добавление города
-  function addCity(event) {
-    event.preventDefault();
+  function switchCityMode(mode) {
+    clearPlace();
+    setCityMode(mode);
+  }
 
-    const name = newCityName.trim();
+  function handleMapPoint(point) {
+    if (!canAdd || submitting.current) return;
+    switchCityMode("manual");
+    setPendingCityPoint(point);
+  }
 
-    if (!name || !pendingCityPoint || !canAdd || submitting.current) return;
+  function selectPlace(place) {
+    clearPlace();
+    setGeoPlace(place);
+    setFocusPoint(place);
+  }
 
-    if (cities.some((city) => city.name.toLowerCase() === name.toLowerCase())) {
-      setCityError("Такой город уже добавлен.");
-      return;
-    }
-
-    submit("/api/cities", { name, ...pendingCityPoint }, "city", setCityError, (city) => {
+  function saveCity(body) {
+    submit("/api/cities", body, "city", setCityError, (city) => {
       setCities((previous) => [...previous, city]);
       selectCity(city.id);
-      setPendingCityPoint(null);
-      setNewCityName("");
-    });
+      clearPlace();
+    }, (error) => setConfirmMatch(error.code === "POSSIBLE_MANUAL_MATCH"));
+  }
+
+  function addCity(event) {
+    event.preventDefault();
+    const name = newCityName.trim();
+    if (name && pendingCityPoint) saveCity({ name, ...pendingCityPoint });
   }
 
   function updateForm(event) {
@@ -442,7 +471,7 @@ function App() {
                 </option>
                 {cities.map((city) => (
                   <option key={city.id} value={city.id}>
-                    {city.name}
+                    {placeLabel(city)}
                   </option>
                 ))}
               </select>
@@ -514,7 +543,7 @@ function App() {
                 <h2><Icon name="pin" /> Карта России</h2>
                 <p>
                   {canAdd
-                    ? "Нажмите на контур карты, чтобы добавить город."
+                    ? "Найдите населённый пункт или укажите место на карте."
                     : "Выберите город, чтобы посмотреть материалы."}
                 </p>
               </div>
@@ -523,14 +552,48 @@ function App() {
               </span>
             </div>
 
+            {canAdd && (
+              <div className="place-picker">
+                <div className="place-modes" role="group" aria-label="Способ добавления населённого пункта">
+                  <button type="button" className={cityMode === "search" ? "primary-button" : "secondary-button"}
+                    aria-pressed={cityMode === "search"} disabled={writesDisabled}
+                    onClick={() => switchCityMode("search")}>Найти по названию</button>
+                  <button type="button" className={cityMode === "manual" ? "primary-button" : "secondary-button"}
+                    aria-pressed={cityMode === "manual"} disabled={writesDisabled}
+                    onClick={() => switchCityMode("manual")}>Указать на карте</button>
+                </div>
+                {cityMode === "search" ? (
+                  <PlaceSearch requestApi={requestApi} token={authInfo.token} disabled={writesDisabled} onSelect={selectPlace} />
+                ) : <p>Нажмите на контур, чтобы поставить метку.</p>}
+              </div>
+            )}
+
             <RussiaMap
               cities={cities}
               selectedCity={selectedCity}
-              pendingCityPoint={pendingCityPoint}
+              pendingCityPoint={geoPlace || pendingCityPoint}
+              focusPoint={focusPoint}
               writesDisabled={writesDisabled}
               onSelect={selectCity}
               onAddPoint={handleMapPoint}
             />
+
+            {canAdd && geoPlace && (
+              <section className="place-selection" aria-label="Предварительная метка">
+                <div>
+                  <strong>{geoPlace.name}</strong>
+                  <small>{[geoPlace.region, geoPlace.district].filter(Boolean).join(" · ")}</small>
+                </div>
+                {cityError && <p role="alert">{cityError}</p>}
+                <div className="place-modes">
+                  <button className="primary-button" type="button" disabled={writesDisabled}
+                    onClick={() => saveCity({ geonamesId: geoPlace.id, confirmExistingName: confirmMatch })}>
+                    {submission === "city" ? "Сохраняем…" : confirmMatch ? "Всё равно добавить отдельно" : "Подтвердить добавление"}
+                  </button>
+                  <button className="secondary-button" type="button" disabled={writesDisabled} onClick={clearPlace}>Отмена</button>
+                </div>
+              </section>
+            )}
 
             {pendingCityPoint && (
               <form
@@ -570,7 +633,7 @@ function App() {
                   className="secondary-button"
                   type="button"
                   disabled={submission === "city"}
-                  onClick={() => setPendingCityPoint(null)}
+                  onClick={clearPlace}
                 >
                   Отмена
                 </button>
@@ -585,19 +648,34 @@ function App() {
               </span>
             </div>
 
-            <div className="city-list">
-              {cities.map((city) => (
+            {catalogReady && cities.length > 0 && (
+              <input
+                type="search"
+                className="search-input"
+                value={cityQuery}
+                aria-label="Поиск по добавленным населённым пунктам"
+                placeholder="Поиск по добавленным населённым пунктам…"
+                aria-controls="saved-city-list"
+                onChange={(event) => setCityQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && cityQuery.trim() && visibleCities.length === 1) {
+                    focusSavedCity(visibleCities[0]);
+                  }
+                }}
+              />
+            )}
+            <div className="city-list" id="saved-city-list">
+              {visibleCities.map((city) => (
                 <button
                   key={city.id}
                   className={`city-chip ${
                     selectedCity === city.id ? "selected" : ""
                   }`}
-                  onClick={() => {
-                    selectCity(city.id);
-                  }}
+                  aria-pressed={selectedCity === city.id}
+                  onClick={() => focusSavedCity(city)}
                 >
                   <Icon name="pin" />
-                  {city.name}
+                  <span className="city-chip-label">{city.name}{city.region && <small>{city.region}</small>}</span>
                   <span className="city-chip-count">
                     {
                       materials.filter(
@@ -608,6 +686,9 @@ function App() {
                 </button>
               ))}
 
+              {catalogReady && cities.length > 0 && visibleCities.length === 0 && (
+                <p className="demo-note" role="status">Населённые пункты не найдены.</p>
+              )}
               {catalogReady && cities.length === 0 && (
                 <p className="demo-note">
                   Городов пока нет.
@@ -622,6 +703,7 @@ function App() {
               <div>
                 <p className="eyebrow">МАТЕРИАЛЫ ГОРОДА</p>
                 <h2>{selectedCityName || "Выберите город"}</h2>
+                {selectedCityRecord?.region && <p>{selectedCityRecord.region}</p>}
                 {catalogReady && <p>{cityMaterials.length} материалов</p>}
               </div>
               <span className="city-icon"><Icon name="book" /></span>
@@ -640,7 +722,7 @@ function App() {
                 const url = externalUrl(item.url);
                 return (
                   <article className="material-item" key={item.id}>
-                    <span className="material-tag"><Icon name="pin" />{selectedCityName}</span>
+                    <span className="material-tag"><Icon name="pin" />{selectedCityRecord && placeLabel(selectedCityRecord)}</span>
                     <h3>{item.title}</h3>
                     <p>
                       {item.description || "Описание не добавлено."}

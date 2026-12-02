@@ -7,6 +7,8 @@ const Database = require("better-sqlite3");
 const jwt = require("jsonwebtoken");
 const crypto = require("node:crypto");
 const querystring = require("node:querystring");
+const { openPlaces } = require("./geonames");
+const { normalizePlaceName } = require("./place-projection");
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
@@ -260,11 +262,22 @@ app.get("/api/me", authenticate, (req, res) => {
   res.json({ user: req.user });
 });
 
-// Публичный просмотр городов.
-app.get("/api/cities", (req, res) => {
-  res.json(
-    db.prepare("SELECT id, name, x, y FROM cities ORDER BY name").all()
-  );
+
+const geoSchema = db.pragma("user_version", { simple: true }) === 1;
+const places = openPlaces();
+const cityColumns = "id, name, x, y" + (geoSchema ? ", geonames_id AS geonamesId, region" : "");
+const listCities = db.prepare("SELECT " + cityColumns + " FROM cities ORDER BY name, id");
+const findCity = db.prepare("SELECT " + cityColumns + " FROM cities WHERE id = ?");
+
+app.get("/api/cities", (req, res) => res.json(listCities.all()));
+
+app.get("/api/places", authenticate, (req, res) => {
+  const { q } = req.query;
+  if (typeof q !== "string" || q.length > 100 || normalizePlaceName(q).length < 2) {
+    return res.status(400).json({ error: "Введите от 2 до 100 символов для поиска" });
+  }
+  if (!places) return res.status(503).json({ error: "Справочник населённых пунктов недоступен" });
+  res.json(places.search(q));
 });
 
 function validCity(body) {
@@ -279,53 +292,87 @@ function hasOnlyFields(body, fields) {
   return body && !Array.isArray(body) && Object.keys(body).every((key) => fields.includes(key));
 }
 
-const findCity = db.prepare("SELECT id, name, x, y FROM cities WHERE id = ?");
+function cityFailure(status, error, code) {
+  return { status, body: { error, code } };
+}
 
-// Добавлять город может пользователь с действительной сессией VK.
-app.post("/api/cities", limitWritesByIp, authenticate, limitWritesByUser, parseJson, (req, res) => {
-  if (!validCity(req.body)) {
-    return res.status(400).json({ error: "Проверьте название и координаты города" });
+const manualFields = ["name", "x", "y"];
+const geoFields = ["geonamesId", "confirmExistingName"];
+const existingByGeoId = geoSchema ? db.prepare("SELECT id FROM cities WHERE geonames_id = ?") : null;
+const manualCities = geoSchema ? db.prepare("SELECT id, name FROM cities WHERE geonames_id IS NULL") : null;
+
+const saveCity = db.transaction((body, id, actor) => {
+  const current = id === null ? null : findCity.get(id);
+  if (id !== null && !current) return cityFailure(404, "Город не найден");
+
+  let fields;
+  let metadata = current?.geonamesId ? { id: current.geonamesId, region: current.region } : null;
+  if (Object.hasOwn(body || {}, "geonamesId")) {
+    if (!hasOnlyFields(body, geoFields) || !Number.isSafeInteger(body.geonamesId) ||
+        body.geonamesId <= 0 || (body.confirmExistingName !== undefined && typeof body.confirmExistingName !== "boolean")) {
+      return cityFailure(400, "Неверные данные населённого пункта");
+    }
+    if (!geoSchema || !places) return cityFailure(503, "Сохранение из GeoNames пока недоступно");
+    const place = places.byId(body.geonamesId);
+    if (!place) return cityFailure(404, "Населённый пункт не найден");
+    const linked = existingByGeoId.get(place.id);
+    if (linked && linked.id !== id) return cityFailure(409, "Этот населённый пункт уже добавлен", "PLACE_EXISTS");
+    const aliases = new Set(places.aliases(place.id));
+    const possibleMatch = manualCities.all().some((city) =>
+      city.id !== id && aliases.has(normalizePlaceName(city.name)),
+    );
+    if (possibleMatch && !body.confirmExistingName) {
+      return cityFailure(409, "Есть запись с таким названием, добавленная вручную. Проверьте, относится ли она к этому населённому пункту.", "POSSIBLE_MANUAL_MATCH");
+    }
+    fields = [place.name, place.x, place.y];
+    metadata = place;
+  } else {
+    if (!hasOnlyFields(body, manualFields) || !validCity(body)) {
+      return cityFailure(400, "Проверьте название и координаты города");
+    }
+    fields = [body.name.trim(), body.x, body.y];
+    if (manualCities && !metadata && manualCities.all().some((city) =>
+      city.id !== id && normalizePlaceName(city.name) === normalizePlaceName(fields[0]),
+    )) {
+      return cityFailure(409, "Город с таким названием уже добавлен вручную");
+    }
   }
 
-  const { name, x, y } = req.body;
+  if (id === null) {
+    const columns = geoSchema ? "name, x, y, created_by, geonames_id, region" : "name, x, y, created_by";
+    const values = geoSchema ? "?, ?, ?, ?, ?, ?" : "?, ?, ?, ?";
+    const params = [...fields, actor];
+    if (geoSchema) params.push(metadata?.id ?? null, metadata?.region ?? null);
+    const result = db.prepare("INSERT INTO cities (" + columns + ") VALUES (" + values + ")").run(...params);
+    return { status: 201, body: findCity.get(result.lastInsertRowid) };
+  }
 
+  const fieldsSql = "name = ?, x = ?, y = ?" + (geoSchema ? ", geonames_id = ?, region = ?" : "");
+  if (geoSchema) fields.push(metadata?.id ?? null, metadata?.region ?? null);
+  db.prepare("UPDATE cities SET " + fieldsSql + " WHERE id = ?").run(...fields, id);
+  return { status: 200, body: findCity.get(id) };
+});
+
+function sendCity(req, res, id) {
   try {
-    const result = db.prepare(`
-      INSERT INTO cities (name, x, y, created_by)
-      VALUES (?, ?, ?, ?)
-    `).run(name.trim(), x, y, req.user.vkUserId);
-
-    res.status(201).json(
-      findCity.get(result.lastInsertRowid)
-    );
+    const result = saveCity.immediate(req.body, id, req.user.vkUserId);
+    return res.status(result.status).json(result.body);
   } catch (error) {
     if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
-      return res.status(409).json({ error: "Такой город уже существует" });
+      return res.status(409).json({ error: "Такой населённый пункт уже существует" });
     }
     throw error;
   }
+}
+
+app.post("/api/cities", limitWritesByIp, authenticate, limitWritesByUser, parseJson, (req, res) => {
+  sendCity(req, res, null);
 });
 
 app.put("/api/cities/:id", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, parseJson, (req, res) => {
   const id = parseRowId(req.params.id);
-  if (id === null || !hasOnlyFields(req.body, ["name", "x", "y"]) || !validCity(req.body)) {
-    return res.status(400).json({ error: "Проверьте идентификатор, название и координаты города" });
-  }
-
-  const { name, x, y } = req.body;
-  try {
-    const city = db.prepare(`
-      UPDATE cities SET name = ?, x = ?, y = ? WHERE id = ?
-      RETURNING id, name, x, y
-    `).get(name.trim(), x, y, id);
-    if (!city) return res.status(404).json({ error: "Город не найден" });
-    res.json(city);
-  } catch (error) {
-    if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
-      return res.status(409).json({ error: "Такой город уже существует" });
-    }
-    throw error;
-  }
+  if (id === null) return res.status(400).json({ error: "Неверный идентификатор города" });
+  sendCity(req, res, id);
 });
 
 const deleteCity = db.transaction((id, expectedCount) => {
