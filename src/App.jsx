@@ -359,7 +359,7 @@ function App() {
         >
           <span className="brand-icon"><Icon name="book" /></span>
           <span>
-            <strong>Методическая карта</strong>
+            <strong>Методическая витрина</strong>
             <small>Закрытый клуб педагогов</small>
           </span>
         </a>
@@ -768,7 +768,7 @@ function App() {
         </div>
 
         <footer className="footer">
-          <span>Методическая карта педагогов России</span>
+          <span>Методическая витрина педагогов России</span>
           <span>Закрытый клуб педагогов</span>
         </footer>
       </main>
