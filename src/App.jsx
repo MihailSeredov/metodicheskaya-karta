@@ -415,7 +415,7 @@ function App() {
           <img className="intro-image" src={atmosphere} alt="" fetchPriority="high" />
           <div className="intro-content">
             <p className="eyebrow">ЕДИНОЕ ПРОСТРАНСТВО ПЕДАГОГОВ</p>
-            <h1 id="welcome-heading">Полезные идеи<br />со всей России</h1>
+            <p className="intro-title" id="welcome-heading">Полезные идеи<br />со всей России</p>
             <p className="subtitle">
               Выбирайте город на карте и знакомьтесь с
               методическими материалами коллег.
@@ -537,20 +537,27 @@ function App() {
         )}
 
         <div className="workspace">
-          <section className="map-card">
-            <div className="section-heading">
-              <div>
-                <h2><Icon name="pin" /> Карта России</h2>
-                <p>
-                  {canAdd
-                    ? "Найдите населённый пункт или укажите место на карте."
-                    : "Выберите город, чтобы посмотреть материалы."}
-                </p>
-              </div>
+          <section className="map-card" aria-labelledby="showcase-title">
+            <header className="showcase-heading">
+              <h1 id="showcase-title">Методическая витрина педагогов России</h1>
               <span className="city-counter">
                 {catalogReady ? cities.length + " городов" : "—"}
               </span>
+            </header>
+            <div className="showcase-description">
+              <p>Единое пространство для обмена педагогическим опытом, методическими разработками и полезными образовательными материалами.</p>
+              <p>Открывайте новые идеи, знакомьтесь с опытом коллег из разных городов России и делитесь собственными наработками</p>
             </div>
+            <details className="showcase-guide">
+              <summary>Как пользоваться витриной?</summary>
+              <ol>
+                <li>Выберите город на карте или воспользуйтесь поиском.</li>
+                <li>Ознакомьтесь с материалами педагогов выбранного города.</li>
+                <li>Добавьте свой город, если его ещё нет на карте.</li>
+                <li>Поделитесь собственными методическими материалами.</li>
+              </ol>
+              <p>Для добавления городов и материалов необходима авторизация через ВКонтакте.</p>
+            </details>
 
             {canAdd && (
               <div className="place-picker">
@@ -654,7 +661,7 @@ function App() {
                 className="search-input"
                 value={cityQuery}
                 aria-label="Поиск по добавленным населённым пунктам"
-                placeholder="Поиск по добавленным населённым пунктам…"
+                placeholder="Поиск города на карте"
                 aria-controls="saved-city-list"
                 onChange={(event) => setCityQuery(event.target.value)}
                 onKeyDown={(event) => {

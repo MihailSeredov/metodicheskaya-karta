@@ -130,7 +130,7 @@ button:disabled { opacity: .58; cursor: default; }
   letter-spacing: .13em;
 }
 
-.intro h1 {
+.intro-title {
   margin: 0;
   font: bold clamp(32px, 4.9vw, 68px)/1.02 var(--heading);
   letter-spacing: -.044em;
@@ -181,6 +181,50 @@ button:disabled { opacity: .58; cursor: default; }
   box-shadow: var(--shadow);
 }
 
+.showcase-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.showcase-heading h1 {
+  margin: 0;
+  font: bold clamp(25px, 2.45vw, 36px)/1.1 var(--heading);
+  letter-spacing: -.025em;
+}
+
+.showcase-description {
+  margin: 12px 0;
+  max-width: 62ch;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.showcase-description p, .showcase-guide p { margin: 0; }
+.showcase-description p + p { margin-top: 6px; }
+
+.showcase-guide {
+  padding: 0 12px;
+  border: 1px solid #e8c994;
+  border-radius: 10px;
+  background: #fff5e0;
+  color: #604018;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.showcase-guide summary {
+  padding: 9px 0;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.showcase-guide ol { margin: 0 0 8px; padding-left: 1.5em; }
+.showcase-guide li + li { margin-top: 3px; }
+.showcase-guide p { padding-bottom: 10px; }
+
 .section-heading {
   display: flex;
   align-items: center;
@@ -225,9 +269,9 @@ button:disabled { opacity: .58; cursor: default; }
   width: 100%;
   margin: 16px 0 9px;
   overflow: hidden;
-  border: 1px solid #eadcc2;
+  border: 1px solid #dfbf8c;
   border-radius: 14px;
-  background: radial-gradient(ellipse at 24% 20%, #fffaf0, #f5e8cf);
+  background: radial-gradient(ellipse at 24% 20%, #fff9ec, #f3dfb8);
 }
 
 .russia-map {
@@ -251,7 +295,7 @@ button:disabled { opacity: .58; cursor: default; }
 .can-place-city { cursor: crosshair; }
 .marker-hit { fill: transparent; }
 .map-preview-point { pointer-events: none; }
-.map-preview-point .marker-dot { fill: #a8660d; }
+.map-preview-point .marker-dot { fill: #9c3e16; }
 
 .map-toolbar {
   display: flex;
@@ -285,21 +329,31 @@ button:disabled { opacity: .58; cursor: default; }
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
-.land { fill: var(--sage); stroke: #728765; stroke-width: 1.5; stroke-linejoin: round; paint-order: stroke fill; }
+.land { stroke: #955519; stroke-width: 1.6; stroke-linejoin: round; paint-order: stroke fill; }
+.region-boundaries {
+  fill: none;
+  stroke: #83501f;
+  stroke-width: .8;
+  stroke-opacity: .72;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
 .map-marker { cursor: pointer; }
-.marker-dot { fill: var(--ink); stroke: #fffaf0; stroke-width: 2.5; }
-.map-marker:is(:hover, :focus-visible, .active) .marker-dot { fill: #a8660d; }
-.marker-halo { fill: #d9952250; stroke: #93620c; stroke-width: 1.5; }
+.marker-dot { fill: var(--ink); stroke: #fff9e9; stroke-width: 3; }
+.map-marker:is(:hover, :focus-visible, .active) .marker-dot { fill: #9c3e16; }
+.marker-halo { fill: #fff0bc99; stroke: #9c3e16; stroke-width: 2.5; }
 .marker-label {
-  font-size: 17px;
+  font-size: 19px;
   font-weight: 700;
   fill: var(--ink);
   paint-order: stroke;
   stroke: #fffaf0;
-  stroke-width: 4px;
+  stroke-width: 5px;
   stroke-linejoin: round;
   pointer-events: none;
 }
+.map-marker.active .marker-label { fill: #692a10; font-weight: 800; }
 
 .map-legend {
   display: flex;
@@ -311,7 +365,7 @@ button:disabled { opacity: .58; cursor: default; }
   padding: 5px 0 13px;
 }
 
-.legend-dot { width: 9px; height: 9px; border-radius: 50%; background: #a8660d; }
+.legend-dot { width: 9px; height: 9px; border-radius: 50%; background: #9c3e16; }
 .legend-note { margin-left: auto; }
 
 .city-list {
@@ -467,12 +521,17 @@ button:disabled { opacity: .58; cursor: default; }
   .intro-image { position: static; width: 100%; height: clamp(112px, 34vw, 180px); object-position: 68% 63%; }
   .intro::after { display: none; }
   .intro-content { padding: 17px 16px; }
-  .intro h1 { font-size: clamp(31px, 8.5vw, 46px); }
+  .intro-title { font-size: clamp(31px, 8.5vw, 46px); }
   .subtitle { margin: 10px 0 12px; font-size: 14px; }
   .workspace { gap: 12px; }
   .map-card, .materials-card, .material-form { padding: 14px; border-radius: 14px; }
   .section-heading h2 { font-size: 23px; }
-  .marker-label { font-size: 22px; }
+  .showcase-heading { flex-wrap: wrap; gap: 8px; }
+  .showcase-heading h1 { flex-basis: 100%; }
+  .marker-label { font-size: 26px; }
+  .map-marker .marker-dot { r: 8px; }
+  .map-marker.active .marker-dot { r: 11px; }
+  .map-marker.active .marker-halo { r: 20px; }
   .map-legend { font-size: 11px; }
   .search-input, .material-form :is(input, select, textarea) { font-size: 16px; }
   .admin-row { flex-direction: column; }

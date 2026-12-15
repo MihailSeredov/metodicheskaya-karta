@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import boundaries from "./assets/russia-boundaries.js";
 import outline from "./assets/russia-outline.js";
 
 const WIDTH = 960;
@@ -23,6 +24,7 @@ function zoom(transform, factor, from, to = from) {
 }
 
 export default function RussiaMap({ cities, selectedCity, pendingCityPoint, focusPoint, writesDisabled, onSelect, onAddPoint }) {
+  const mapId = useId();
   const svg = useRef(null);
   const mapLayer = useRef(null);
   const camera = useRef(HOME);
@@ -152,11 +154,19 @@ export default function RussiaMap({ cities, selectedCity, pendingCityPoint, focu
         onContextMenu={(event) => event.preventDefault()}
       >
         <defs>
-          <pattern id="mapDots" width="18" height="18" patternUnits="userSpaceOnUse">
-            <circle cx="2" cy="2" r="1" fill="#c5ac85" />
+          <pattern id={mapId + "-dots"} width="18" height="18" patternUnits="userSpaceOnUse">
+            <circle cx="2" cy="2" r="1" fill="#ba925a" opacity=".48" />
           </pattern>
+          <linearGradient id={mapId + "-land"} x1="0%" y1="100%" x2="95%" y2="0%">
+            <stop offset="0%" stopColor="#f4d28c" />
+            <stop offset="54%" stopColor="#e9b65b" />
+            <stop offset="100%" stopColor="#d69032" />
+          </linearGradient>
+          <clipPath id={mapId + "-outline"}>
+            <path d={outline} clipRule="evenodd" />
+          </clipPath>
         </defs>
-        <rect width={WIDTH} height={HEIGHT} fill="url(#mapDots)" />
+        <rect width={WIDTH} height={HEIGHT} fill={`url(#${mapId}-dots)`} />
         <g
           ref={mapLayer}
           className="map-layer"
@@ -165,9 +175,17 @@ export default function RussiaMap({ cities, selectedCity, pendingCityPoint, focu
           <path
             className={writesDisabled ? "land" : "land can-place-city"}
             d={outline}
+            fill={`url(#${mapId}-land)`}
             fillRule="evenodd"
             vectorEffect="non-scaling-stroke"
             onClick={addPoint}
+          />
+          <path
+            aria-hidden="true"
+            className="region-boundaries"
+            d={boundaries}
+            clipPath={`url(#${mapId}-outline)`}
+            vectorEffect="non-scaling-stroke"
           />
           {cities.map((city) => {
             const active = selectedCity === city.id;
@@ -191,9 +209,9 @@ export default function RussiaMap({ cities, selectedCity, pendingCityPoint, focu
                 }}
               >
                 <circle r="20" className="marker-hit" />
-                {active && <circle r="15" className="marker-halo" />}
-                <circle r={active ? 7 : 5} className="marker-dot" />
-                <text y="-13" textAnchor="middle" className="marker-label">{city.name}</text>
+                {active && <circle r="17" className="marker-halo" />}
+                <circle r={active ? 8 : 6} className="marker-dot" />
+                <text y={active ? "-21" : "-14"} textAnchor="middle" className="marker-label">{city.name}</text>
               </g>
             );
           })}
