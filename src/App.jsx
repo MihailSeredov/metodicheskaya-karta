@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import bridge from "@vkontakte/vk-bridge";
+import { initializeBridge } from "./vk-initialization.js";
 import AdminPanel from "./AdminPanel.jsx";
 import ReportMaterial from "./ReportMaterial.jsx";
 import PrivacyPanel from "./PrivacyPanel.jsx";
@@ -21,34 +21,7 @@ const expiredSession = {
   status: "expired",
   message: "Сессия завершилась. Откройте приложение заново через ВКонтакте.",
 };
-let bridgeInitialization;
-
-function initializeBridge() {
-  if (!bridgeInitialization) {
-    let timeout;
-    const deadline = new Promise((_, reject) => {
-      timeout = setTimeout(() => reject(new Error("ВКонтакте не ответил на запрос инициализации.")), 10_000);
-    });
-    bridgeInitialization = Promise.race([bridge.send("VKWebAppInit"), deadline])
-      .then(({ result }) => {
-        if (!result) throw new Error("Не удалось инициализировать VK Bridge.");
-      })
-      .catch((error) => {
-        bridgeInitialization = undefined;
-        throw error;
-      })
-      .finally(() => clearTimeout(timeout));
-  }
-  return bridgeInitialization;
-}
-
-function App() {
-  const insets = useVkInsets();
-  const [launchParams] = useState(() => window.location.search.slice(1));
-  const [insideVk] = useState(() => {
-    const query = new URLSearchParams(launchParams);
-    return query.has("vk_user_id") || query.has("sign") || bridge.isEmbedded();
-  });
+function App({ insideVk, launchParams }) {
   const [legalPack, setLegalPack] = useState(null);
   const [legalOpen, setLegalOpen] = useState(false);
   const [decision, setDecision] = useState(null);
@@ -64,6 +37,7 @@ function App() {
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [supportOpen, setSupportOpen] = useState(false);
   const [authAttempt, setAuthAttempt] = useState(0);
+  const insets = useVkInsets(insideVk, authAttempt);
   const [renewalToken, setRenewalToken] = useState(null);
   const activeToken = useRef(null);
   const [adminNotice, setAdminNotice] = useState("");
