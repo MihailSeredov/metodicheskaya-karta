@@ -9,6 +9,11 @@ const crypto = require("node:crypto");
 const querystring = require("node:querystring");
 const { openPlaces } = require("./geonames");
 const { normalizePlaceName } = require("./place-projection");
+const { migrateModeration, registerModeration } = require("./moderation");
+const { migrateDeletionRequests, registerDeletionRequests } = require("./deletion-requests");
+const { setupConsent } = require("./consent");
+const { setupMaterialSubmissions } = require("./material-submissions");
+const { setupErasure } = require("./erasure");
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
@@ -49,7 +54,7 @@ app.set("json escape", true);
 app.use(cors({
   origin: allowedOrigins,
   methods: ["GET", "POST", "PUT", "DELETE"],
-  allowedHeaders: ["Authorization", "Content-Type"],
+  allowedHeaders: ["Authorization", "Content-Type", "Idempotency-Key"],
   exposedHeaders: ["Retry-After"],
 }));
 app.use("/api", (req, res, next) => {
@@ -115,7 +120,12 @@ db.exec(`
 `);
 
 // Первоначальные администраторы задаются в .env.
-const adminIds = commaSeparated(process.env.ADMIN_VK_IDS).filter(validVkId);
+migrateModeration(db);
+migrateDeletionRequests(db);
+const consent = setupConsent(db, process.env.LEGAL_DOCUMENTS_FILE);
+const saveMaterial = setupMaterialSubmissions(db, db.prepare("SELECT 1 FROM cities WHERE id = ?"));
+const erasure = setupErasure(db);
+const adminIds = commaSeparated(process.env.ADMIN_VK_IDS).filter((id) => validVkId(id) && !erasure.isErased(id));
 
 const insertAdmin = db.prepare(
   "INSERT OR IGNORE INTO admins (vk_user_id) VALUES (?)"
@@ -166,16 +176,59 @@ function verifyLaunchParams(rawParams) {
     return { expired: true };
   }
 
-  return { userId };
+  return { userId, timestamp: Number(timestamp) };
 }
 
 const selectAdmin = db.prepare("SELECT 1 FROM admins WHERE vk_user_id = ?");
+const selectBlock = db.prepare("SELECT 1 FROM blocked_users WHERE vk_user_id = ?");
+const deletionHold = db.prepare("SELECT 1 FROM deletion_requests WHERE vk_user_id = ? AND started_at IS NOT NULL");
+const selectDeletionHold = { get: (id) => erasure.isErased(id) || erasure.isHeld?.(id) || deletionHold.get(id) };
+const activeAdminCount = db.prepare(`
+  SELECT COUNT(*) AS count FROM admins
+  WHERE NOT EXISTS (SELECT 1 FROM blocked_users WHERE vk_user_id = admins.vk_user_id)
+  AND NOT EXISTS (SELECT 1 FROM deletion_requests WHERE vk_user_id = admins.vk_user_id AND started_at IS NOT NULL)
+`);
 
-function getUser(vkUserId) {
-  return { vkUserId, isAdmin: Boolean(selectAdmin.get(vkUserId)) };
+function isActiveAdmin(id) {
+  return Boolean(selectAdmin.get(id) && !isBlocked(id) && !selectDeletionHold.get(id));
 }
 
-function authenticate(req, res, next) {
+function isBlocked(id) {
+  return Boolean(selectBlock.get(id) || erasure.isBlocked?.(id));
+}
+
+function getUser(vkUserId) {
+  const blocked = isBlocked(vkUserId);
+  return { vkUserId, isAdmin: Boolean(!blocked && selectAdmin.get(vkUserId)), ...(blocked && { blocked }) };
+}
+
+function rejectDeletionHold(res) {
+  return res.status(401).json({
+    code: "DELETION_IN_PROGRESS",
+    error: "Запрос на удаление данных принят в работу. Вход приостановлен. За статусом можно обратиться в поддержку.",
+  });
+}
+
+function requireUnblocked(req, res, next) {
+  if (selectDeletionHold.get(req.user.vkUserId)) return rejectDeletionHold(res);
+  if (!consent.isActive(req.user.vkUserId, req.grantId)) return rejectSessionConsent(res, req.user.vkUserId, req.grantId);
+  if (isBlocked(req.user.vkUserId)) {
+    return res.status(403).json({ code: "USER_BLOCKED", error: "Изменения недоступны: пользователь заблокирован." });
+  }
+  next();
+}
+
+function rejectConsent(res, status = 401, code = "CONSENT_REQUIRED") {
+  return res.status(status).json({
+    code, error: "Для входа подтвердите действующую редакцию документов и согласие.",
+  });
+}
+
+function rejectSessionConsent(res, vkUserId, grantId) {
+  return rejectConsent(res, 401, consent.isRenewable(vkUserId, grantId) ? "CONSENT_UPDATED" : "CONSENT_REQUIRED");
+}
+
+function readSession(req, res, next) {
   res.set("Cache-Control", "no-store");
   const token = /^Bearer ([^\s]+)$/i.exec(req.get("Authorization") || "")?.[1];
   let payload;
@@ -200,12 +253,30 @@ function authenticate(req, res, next) {
     return res.status(401).json({ error: "Недействительная сессия" });
   }
 
-  req.user = getUser(payload.vkUserId);
+  if (selectDeletionHold.get(payload.vkUserId)) return rejectDeletionHold(res);
+  req.session = payload;
   next();
 }
 
+function authenticateSession(req, res, next) {
+  readSession(req, res, () => {
+    const payload = req.session;
+    if (!consent.isActive(payload.vkUserId, payload.grantId)) {
+      return rejectSessionConsent(res, payload.vkUserId, payload.grantId);
+    }
+    req.grantId = payload.grantId;
+    req.user = getUser(payload.vkUserId);
+    next();
+  });
+}
+
+function authenticate(req, res, next) {
+  if (req.method === "GET" || req.method === "HEAD") return authenticateSession(req, res, next);
+  return authenticateSession(req, res, () => requireUnblocked(req, res, next));
+}
+
 function requireAdmin(req, res, next) {
-  if (!req.user.isAdmin) {
+  if (!isActiveAdmin(req.user.vkUserId)) {
     return res.status(403).json({ code: "ADMIN_REQUIRED", error: "Требуются права администратора" });
   }
   next();
@@ -231,9 +302,16 @@ app.get("/api/health", (req, res) => {
   res.json({ ok: true, service: "methodicheskaya-karta" });
 });
 
+app.get("/api/legal/documents", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (!consent.isCurrent()) return res.status(503).json({ error: "Документы пока недоступны." });
+  res.json(consent.pack);
+});
+
 // Обмен подписанных параметров VK на короткую серверную сессию.
 app.post("/api/auth/vk", limitLogin, parseJson, (req, res) => {
   res.set("Cache-Control", "no-store");
+  if (!consent.matches(req.body?.decision)) return rejectConsent(res, 409);
   const launch = verifyLaunchParams(req.body?.launchParams);
 
   if (!launch) {
@@ -249,13 +327,45 @@ app.post("/api/auth/vk", limitLogin, parseJson, (req, res) => {
     });
   }
 
-  const token = jwt.sign({ vkUserId: launch.userId }, SESSION_SECRET, {
+  if (selectDeletionHold.get(launch.userId)) return rejectDeletionHold(res);
+  if (launch.timestamp <= Math.floor((erasure.lastWithdrawal?.(launch.userId) ?? 0) / 1000)) {
+    return res.status(401).json({ error: "Откройте витрину заново через ВКонтакте после отзыва согласия." });
+  }
+  const grantId = consent.issueGrant(launch.userId, launch.timestamp);
+  if (!grantId) {
+    return res.status(401).json({ error: "Откройте витрину заново через ВКонтакте после отзыва согласия." });
+  }
+  return sendSession(res, launch.userId, grantId);
+});
+
+function sendSession(res, vkUserId, grantId, previousExpiry) {
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = previousExpiry ?? iat + SESSION_SECONDS;
+  if (exp <= iat) return res.status(401).json({ code: "SESSION_EXPIRED", error: "Сессия завершилась." });
+  const token = jwt.sign({ vkUserId, grantId, iat, exp }, SESSION_SECRET, {
     algorithm: SESSION_ALGORITHM,
     issuer: SESSION_ISSUER,
-    expiresIn: SESSION_SECONDS,
   });
 
-  res.json({ token, user: getUser(launch.userId), expiresIn: SESSION_SECONDS });
+  return res.json({ token, user: getUser(vkUserId), expiresIn: exp - iat });
+}
+
+app.post("/api/auth/reaccept", limitLogin, parseJson, readSession, (req, res) => {
+  if (!consent.matches(req.body?.decision)) return rejectConsent(res, 409);
+  const { vkUserId, grantId, exp } = req.session;
+  const renewed = consent.renewGrant(vkUserId, grantId);
+  if (!renewed) return rejectConsent(res);
+  return sendSession(res, vkUserId, renewed, exp);
+});
+
+const withdrawConsent = db.transaction((userId) => {
+  const time = Date.now();
+  consent.withdraw(userId, time);
+  erasure.recordWithdrawal?.(userId, time);
+});
+app.post("/api/privacy/withdraw-consent", limitWritesByIp, authenticateSession, limitWritesByUser, (req, res) => {
+  withdrawConsent.immediate(req.user.vkUserId);
+  res.json({ ok: true });
 });
 
 app.get("/api/me", authenticate, (req, res) => {
@@ -365,11 +475,11 @@ function sendCity(req, res, id) {
   }
 }
 
-app.post("/api/cities", limitWritesByIp, authenticate, limitWritesByUser, parseJson, (req, res) => {
+app.post("/api/cities", limitWritesByIp, authenticate, limitWritesByUser, parseJson, requireUnblocked, (req, res) => {
   sendCity(req, res, null);
 });
 
-app.put("/api/cities/:id", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, parseJson, (req, res) => {
+app.put("/api/cities/:id", limitWritesByIp, authenticate, limitWritesByUser, parseJson, requireUnblocked, requireAdmin, (req, res) => {
   const id = parseRowId(req.params.id);
   if (id === null) return res.status(400).json({ error: "Неверный идентификатор города" });
   sendCity(req, res, id);
@@ -424,7 +534,9 @@ app.get("/api/materials", (req, res) => {
            m.title, m.author, m.url, m.description, m.created_at AS createdAt
     FROM materials m
     JOIN cities c ON c.id = m.city_id
-    ${cityId ? "WHERE m.city_id = ?" : ""}
+    WHERE NOT EXISTS (
+      SELECT 1 FROM deletion_requests d WHERE d.vk_user_id = m.created_by AND d.started_at IS NOT NULL
+    ) ${cityId ? "AND m.city_id = ?" : ""}
     ORDER BY m.created_at DESC
   `;
 
@@ -449,27 +561,23 @@ function parseMaterial(body) {
 }
 
 // Добавлять материал может пользователь с действительной сессией VK.
-app.post("/api/materials", limitWritesByIp, authenticate, limitWritesByUser, parseJson, (req, res) => {
+app.post("/api/materials", limitWritesByIp, authenticate, limitWritesByUser, parseJson, requireUnblocked, (req, res) => {
+  if (req.body?.publicationRightsConfirmed !== true) {
+    return res.status(400).json({ code: "PUBLICATION_RIGHTS_REQUIRED", error: "Подтвердите права на материал и основания для публикации сведений об авторе." });
+  }
   const fields = parseMaterial(req.body);
   if (!fields) {
     return res.status(400).json({ error: "Проверьте поля материала" });
   }
-  if (!findCity.get(fields[0])) {
-    return res.status(400).json({ error: "Сначала добавьте город" });
+  const requestId = req.get("Idempotency-Key");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId || "")) {
+    return res.status(400).json({ error: "Укажите корректный номер отправки материала." });
   }
-
-  const result = db.prepare(`
-    INSERT INTO materials (city_id, title, author, url, description, created_by)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(...fields, req.user.vkUserId);
-
-  res.status(201).json(
-    db.prepare("SELECT id, city_id, title, author, url, description, created_at FROM materials WHERE id = ?")
-      .get(result.lastInsertRowid)
-  );
+  const { status, material, error } = saveMaterial.immediate(req.user.vkUserId, requestId.toLowerCase(), fields);
+  res.status(status).json(material ?? { error });
 });
 
-app.put("/api/materials/:id", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, parseJson, (req, res) => {
+app.put("/api/materials/:id", limitWritesByIp, authenticate, limitWritesByUser, parseJson, requireUnblocked, requireAdmin, (req, res) => {
   const id = parseRowId(req.params.id);
   const fields = parseMaterial(req.body);
   if (id === null || !fields || typeof req.body.description !== "string" ||
@@ -514,7 +622,7 @@ app.get("/api/admins", authenticate, requireAdmin, (req, res) => {
   ).all());
 });
 
-app.post("/api/admins", limitWritesByIp, authenticate, limitWritesByUser, requireAdmin, parseJson, (req, res) => {
+app.post("/api/admins", limitWritesByIp, authenticate, limitWritesByUser, parseJson, requireUnblocked, requireAdmin, (req, res) => {
   const suppliedId = req.body?.vkUserId;
   const id = typeof suppliedId === "number" && Number.isSafeInteger(suppliedId)
     ? String(suppliedId)
@@ -524,6 +632,7 @@ app.post("/api/admins", limitWritesByIp, authenticate, limitWritesByUser, requir
     return res.status(400).json({ error: "Укажите числовой VK ID" });
   }
 
+  if (erasure.isErased(id) || erasure.isHeld?.(id)) return res.status(409).json({ error: "Доступ пользователя прекращён." });
   const result = insertAdmin.run(id);
   if (!result.changes) {
     return res.status(409).json({ error: "Этот пользователь уже администратор" });
@@ -533,9 +642,9 @@ app.post("/api/admins", limitWritesByIp, authenticate, limitWritesByUser, requir
 });
 
 const deleteAdmin = db.transaction((id, actorId) => {
-  if (!selectAdmin.get(actorId)) return 403;
+  if (!isActiveAdmin(actorId)) return 403;
   if (!selectAdmin.get(id)) return 404;
-  if (adminCount.get().count <= 1) return 400;
+  if (isActiveAdmin(id) && activeAdminCount.get().count <= 1) return 400;
   db.prepare("DELETE FROM admins WHERE vk_user_id = ?").run(id);
   return 200;
 });
@@ -557,6 +666,15 @@ app.delete("/api/admins/:vkUserId", limitWritesByIp, authenticate, limitWritesBy
   }
 
   res.json({ ok: true });
+});
+
+registerModeration(app, db, {
+  authenticate, requireAdmin, requireUnblocked, limitWritesByIp, limitWritesByUser, parseJson,
+  parseRowId, validVkId, rateLimit, isActiveAdmin, activeAdminCount, erasure,
+});
+registerDeletionRequests(app, db, {
+  authenticate, authenticateSession, requireAdmin, limitWritesByIp, limitWritesByUser, parseRowId, activeAdminCount, isActiveAdmin,
+  erasure, parseJson,
 });
 
 app.use((error, req, res, _next) => {

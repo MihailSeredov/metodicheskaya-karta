@@ -473,6 +473,8 @@ button:disabled { opacity: .58; cursor: default; }
 .material-form > p { color: var(--muted); line-height: 1.5; margin: 8px 0 16px; font-size: 14px; }
 .material-form label { display: block; font-size: 13px; font-weight: 650; margin-bottom: 13px; }
 .material-form :is(input, select, textarea) { margin-top: 6px; font-weight: 400; }
+.material-form label.publication-rights { display: flex; align-items: flex-start; gap: 8px; }
+.material-form .publication-rights input { width: auto; flex: none; margin-top: 4px; accent-color: var(--ink); }
 .material-form textarea { resize: vertical; }
 .material-form > .secondary-button { margin-left: 6px; }
 
@@ -587,4 +589,111 @@ button:disabled { opacity: .58; cursor: default; }
 
 @media (max-width: 570px) {
   .place-options li { min-height: 44px; }
+}
+.material-report {
+  margin-top: 12px;
+}
+
+.material-report .material-form,
+.moderation-panel .material-form {
+  margin-top: 12px;
+}
+
+.moderation-panel .admin-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.privacy-region {
+  margin-bottom: 16px;
+}
+
+.privacy-dialog {
+  width: min(520px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  overflow: auto;
+  color: var(--ink);
+}
+
+.privacy-dialog::backdrop {
+  background: rgb(12 48 88 / 45%);
+}
+
+.app {
+  --inset-top: max(env(safe-area-inset-top, 0px), var(--vk-inset-top, 0px));
+  --inset-right: max(env(safe-area-inset-right, 0px), var(--vk-inset-right, 0px));
+  --inset-bottom: max(env(safe-area-inset-bottom, 0px), var(--vk-inset-bottom, 0px));
+  --inset-left: max(env(safe-area-inset-left, 0px), var(--vk-inset-left, 0px));
+  padding: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left);
+}
+
+.privacy-dialog {
+  max-width: calc(100% - var(--inset-left) - var(--inset-right) - 32px);
+  max-height: calc(100% - var(--inset-top) - var(--inset-bottom) - 32px);
+  inset: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left);
+}
+
+.loading-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-block: 4px;
+  color: var(--muted);
+}
+
+.loading-spinner {
+  width: 1em;
+  height: 1em;
+  flex: none;
+  border: 2px solid var(--line);
+  border-top-color: #9c6a19;
+  border-radius: 50%;
+  animation: loading-spin 800ms linear infinite;
+}
+
+@keyframes loading-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loading-spinner { animation: none; }
+}
+
+.material-description {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.legal-panel {
+  margin-block: 16px;
+}
+
+.legal-panel details {
+  padding-block: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.legal-panel summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.legal-decisions {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin: 14px 0 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.legal-decisions label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.legal-decisions input {
+  margin-top: 4px;
+  accent-color: var(--ink);
 }

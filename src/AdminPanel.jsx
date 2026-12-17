@@ -3,11 +3,16 @@ import Icon from "./Icon.jsx";
 import PlaceSearch from "./PlaceSearch.jsx";
 import { placeLabel } from "./place-label.js";
 import RussiaMap from "./RussiaMap.jsx";
+import ModerationPanel from "./ModerationPanel.jsx";
+import DeletionRequestsPanel from "./DeletionRequestsPanel.jsx";
+import LoadingStatus from "./LoadingStatus.jsx";
 
 const sections = [
   ["cities", "Города", "pin"],
   ["materials", "Публикации", "book"],
   ["admins", "Администраторы", "notebook"],
+  ["reports", "Жалобы", "notebook"],
+  ["deletion", "Запросы на удаление данных", "notebook"],
 ];
 
 function Editor({ entity, record, cities, busy, onSave, onCancel, requestApi, token, matchWarning, onNewPlace }) {
@@ -265,7 +270,7 @@ export default function AdminPanel({
         ))}
       </nav>
 
-      {busy && <p role="status">Выполняем операцию…</p>}
+      {busy && <LoadingStatus>Выполняем операцию…</LoadingStatus>}
       {feedback && <p role={feedback.error ? "alert" : "status"}>{feedback.message}</p>}
 
       {confirmation && (
@@ -284,9 +289,13 @@ export default function AdminPanel({
         </section>
       )}
 
-      {catalogSection ? (
+      {section === "deletion" ? (
+        <DeletionRequestsPanel token={token} userId={userId} requestApi={requestApi} onAccessLost={onAccessLost} />
+      ) : section === "reports" ? (
+        <ModerationPanel token={token} requestApi={requestApi} onAccessLost={onAccessLost} onCatalogChange={onCatalogChange} />
+      ) : catalogSection ? (
         <>
-          {catalog.loading && <p role="status">Загружаем каталог…</p>}
+          {catalog.loading && <LoadingStatus>Загружаем каталог…</LoadingStatus>}
           {catalog.error && (
             <div>
               <p role="alert">{catalog.error}</p>
@@ -356,7 +365,7 @@ export default function AdminPanel({
                 setAttempt((previous) => previous + 1);
               }}>Повторить загрузку</button>
             </div>
-          ) : !admins ? <p role="status">Загружаем администраторов…</p> : (
+          ) : !admins ? <LoadingStatus>Загружаем администраторов…</LoadingStatus> : (
             <>
               <form className="material-form admin-form" onSubmit={(event) => {
                 event.preventDefault();

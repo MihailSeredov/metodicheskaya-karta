@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import LoadingStatus from "./LoadingStatus.jsx";
 
 export default function PlaceSearch({ requestApi, token, disabled, onSelect }) {
   const id = useId();
@@ -81,7 +82,7 @@ export default function PlaceSearch({ requestApi, token, disabled, onSelect }) {
           }
         }}
       />
-      {visible && !current && <p role="status">Ищем населённые пункты…</p>}
+      {visible && !current && <LoadingStatus>Ищем населённые пункты…</LoadingStatus>}
       {visible && current?.error && <p role="alert">{current.error}</p>}
       {visible && current?.options?.length === 0 && <p role="status">Ничего не найдено.</p>}
       {expanded && (

@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import bridge from "@vkontakte/vk-bridge";
 import AdminPanel from "./AdminPanel.jsx";
+import ReportMaterial from "./ReportMaterial.jsx";
+import PrivacyPanel from "./PrivacyPanel.jsx";
+import SupportPanel from "./SupportPanel.jsx";
+import LoadingStatus from "./LoadingStatus.jsx";
+import LegalPanel from "./LegalPanel.jsx";
+import { requestApi as fetchApi } from "./request-api.js";
+import { vkAwayUrl } from "./vk-away.js";
+import { materialSubmissionKey } from "./material-submission-key.js";
+import { useVkInsets } from "./use-vk-insets.js";
 import Icon from "./Icon.jsx";
 import RussiaMap from "./RussiaMap.jsx";
 import PlaceSearch from "./PlaceSearch.jsx";
@@ -24,60 +33,39 @@ function initializeBridge() {
       .then(({ result }) => {
         if (!result) throw new Error("Не удалось инициализировать VK Bridge.");
       })
+      .catch((error) => {
+        bridgeInitialization = undefined;
+        throw error;
+      })
       .finally(() => clearTimeout(timeout));
   }
   return bridgeInitialization;
 }
 
-function externalUrl(value) {
-  try {
-    const url = new URL(value);
-    if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
-      return url.href;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-
-
-async function requestApi(path, { body, token, signal, method = body ? "POST" : "GET" } = {}) {
-  let response;
-  try {
-    response = await fetch(path, {
-      method,
-      headers: {
-        ...(body && { "Content-Type": "application/json" }),
-        ...(token && { Authorization: "Bearer " + token }),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal,
-      referrerPolicy: "no-referrer",
-    });
-  } catch {
-    throw new Error("Не удалось подключиться к серверу.");
-  }
-
-  const data = await response.json().catch(() => null);
-  if (!response.ok) {
-    const error = new Error(data?.error || "Ошибка API (HTTP " + response.status + ").");
-    error.status = response.status;
-    error.code = data?.code;
-    throw error;
-  }
-  if (!data) throw new Error("Сервер вернул некорректный ответ.");
-  return data;
-}
-
 function App() {
+  const insets = useVkInsets();
+  const [launchParams] = useState(() => window.location.search.slice(1));
+  const [insideVk] = useState(() => {
+    const query = new URLSearchParams(launchParams);
+    return query.has("vk_user_id") || query.has("sign") || bridge.isEmbedded();
+  });
+  const [legalPack, setLegalPack] = useState(null);
+  const [legalOpen, setLegalOpen] = useState(false);
+  const [decision, setDecision] = useState(null);
+  const [declined, setDeclined] = useState(false);
+  const [legalAttempt, setLegalAttempt] = useState(0);
+  const [legalError, setLegalError] = useState("");
   const [authInfo, setAuthInfo] = useState({
     status: "checking",
     message: "Проверяем авторизацию...",
   });
   const [adminBusy, setAdminBusy] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(false);
+  const [authAttempt, setAuthAttempt] = useState(0);
+  const [renewalToken, setRenewalToken] = useState(null);
+  const activeToken = useRef(null);
   const [adminNotice, setAdminNotice] = useState("");
   const [cities, setCities] = useState([]);
   const [materials, setMaterials] = useState([]);
@@ -85,6 +73,7 @@ function App() {
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [submission, setSubmission] = useState("");
   const submitting = useRef(false);
+  const materialSubmissions = useRef(new Map());
   const [cityError, setCityError] = useState("");
   const [materialError, setMaterialError] = useState("");
   const [selectedCity, setSelectedCity] = useState("");
@@ -106,8 +95,40 @@ function App() {
     description: "",
   });
 
+  const canBrowse = !insideVk || Boolean(authInfo.token);
+  const showLegal = legalOpen || (insideVk && !authInfo.token);
+  const requestApi = useCallback(async (path, options) => {
+    try {
+      return await fetchApi(path, options);
+    } catch (error) {
+      if (error.code === "CONSENT_UPDATED" && options?.token && options.token === activeToken.current) {
+        activeToken.current = null;
+        setRenewalToken(options.token);
+        setDecision(null);
+        setLegalPack(null);
+        setLegalError("");
+        setDeclined(false);
+        setAdminOpen(false);
+        setCatalog({ loading: true, error: "" });
+        setAuthInfo({ status: "reaccept", message: "Документы обновились. Ознакомьтесь с новой редакцией." });
+      }
+      throw error;
+    }
+  }, []);
 
   useEffect(() => {
+    if (!showLegal || legalPack) return;
+    const controller = new AbortController();
+    requestApi("/api/legal/documents", { signal: controller.signal }).then((pack) => {
+      if (!controller.signal.aborted) setLegalPack(pack);
+    }).catch((error) => {
+      if (!controller.signal.aborted) setLegalError(error.message);
+    });
+    return () => controller.abort();
+  }, [showLegal, legalPack, legalAttempt, requestApi]);
+
+  useEffect(() => {
+    if (!canBrowse) return;
     const controller = new AbortController();
     const options = { signal: controller.signal };
 
@@ -137,13 +158,12 @@ function App() {
 
     loadCatalog();
     return () => controller.abort();
-  }, [loadAttempt]);
+  }, [loadAttempt, canBrowse, requestApi]);
 
   useEffect(() => {
     const controller = new AbortController();
 
     async function loginWithVK() {
-      const launchParams = window.location.search.slice(1);
       const params = new URLSearchParams(launchParams);
       if (!params.has("sign") || !params.has("vk_user_id")) {
         setAuthInfo({
@@ -153,40 +173,81 @@ function App() {
         return;
       }
 
+      if (!decision) return;
       try {
         await initializeBridge();
         if (controller.signal.aborted) return;
-        const { token, user, expiresIn } = await requestApi("/api/auth/vk", {
-          body: { launchParams },
+        const signedParams = new URLSearchParams([...params].filter(([key]) => key === "sign" || key.startsWith("vk_")));
+        const { token, user, expiresIn } = await fetchApi(renewalToken ? "/api/auth/reaccept" : "/api/auth/vk", {
+          body: renewalToken ? { decision } : { launchParams: signedParams.toString(), decision },
+          token: renewalToken,
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
         if (!token || !user || !Number.isSafeInteger(expiresIn) || expiresIn <= 0) {
           throw new Error("Сервер не вернул данные сессии.");
         }
+        activeToken.current = token;
         setAuthInfo({ status: "authenticated", token, user, expiresAt: Date.now() + expiresIn * 1000 });
       } catch (error) {
         if (!controller.signal.aborted) {
-          setAuthInfo({ status: "error", message: error.message || "Ошибка авторизации VK." });
+          if (error.code === "CONSENT_REQUIRED" && error.status === 409) {
+            setDecision(null);
+            setLegalPack(null);
+            setLegalError("");
+          }
+          setAuthInfo({
+            status: "error", message: error.message || "Ошибка авторизации VK.",
+            retryable: !error.status || error.status >= 500 || error.status === 429,
+          });
         }
       }
     }
 
     loginWithVK();
     return () => controller.abort();
-  }, []);
+  }, [authAttempt, decision, launchParams, renewalToken]);
+
+  const sessionToken = authInfo.token;
+  useEffect(() => {
+    if (!sessionToken) return;
+    const controller = new AbortController();
+    let checking = false;
+    async function checkSession() {
+      if (checking) return;
+      checking = true;
+      try {
+        await requestApi("/api/me", { token: sessionToken, signal: controller.signal });
+      } catch {
+        // The shared request handler opens the new documents when the server reports a revision change.
+      } finally {
+        checking = false;
+      }
+    }
+    const interval = setInterval(checkSession, 30_000);
+    window.addEventListener("focus", checkSession);
+    return () => {
+      controller.abort();
+      clearInterval(interval);
+      window.removeEventListener("focus", checkSession);
+    };
+  }, [sessionToken, requestApi]);
 
   const { expiresAt } = authInfo;
   useEffect(() => {
     if (!expiresAt) return;
-    const timer = setTimeout(() => setAuthInfo(expiredSession), Math.max(0, expiresAt - Date.now()));
+    const timer = setTimeout(() => {
+      activeToken.current = null;
+      setDecision(null);
+      setAuthInfo(expiredSession);
+    }, Math.max(0, expiresAt - Date.now()));
     return () => clearTimeout(timer);
   }, [expiresAt]);
 
   const handleAdminAccess = useCallback((status) => {
     setAdminOpen(false);
     if (status === 401) {
-      setAuthInfo(expiredSession);
+      setAuthInfo((previous) => previous.status === "reaccept" ? previous : expiredSession);
     } else {
       setAuthInfo((previous) => previous.user
         ? { ...previous, user: { ...previous.user, isAdmin: false } }
@@ -219,7 +280,7 @@ function App() {
   }
 
   const catalogReady = !catalog.loading && !catalog.error;
-  const canAdd = Boolean(authInfo.token) && catalogReady;
+  const canAdd = Boolean(authInfo.token) && !authInfo.user?.blocked && catalogReady;
   const writesDisabled = !canAdd || Boolean(submission);
   const selectedCityRecord = cities.find((city) => city.id === selectedCity);
   const selectedCityName = selectedCityRecord?.name;
@@ -252,11 +313,18 @@ function App() {
     setError("");
 
     try {
-      const data = await requestApi(path, { body, token: authInfo.token });
+      const delivery = kind === "material" ? await materialSubmissionKey(authInfo.user.vkUserId, body, materialSubmissions.current) : null;
+      const data = await requestApi(path, { body, token: authInfo.token, idempotencyKey: delivery?.key });
+      delivery?.clear();
       onSuccess(data);
     } catch (error) {
-      if (error.status === 401) {
+      if (error.status === 401 && error.code !== "CONSENT_UPDATED") {
         setAuthInfo(expiredSession);
+      } else if (error.code === "USER_BLOCKED") {
+        setAuthInfo((previous) => ({
+          ...previous,
+          user: { ...previous.user, blocked: true, isAdmin: false },
+        }));
       }
       setError(error.message);
       onError?.(error);
@@ -326,6 +394,10 @@ function App() {
   function addMaterial(event) {
     event.preventDefault();
     if (!canAdd || submitting.current) return;
+    if (!new FormData(event.currentTarget).has("publicationRightsConfirmed")) {
+      setMaterialError("Подтвердите права на материал и основания для публикации сведений об авторе.");
+      return;
+    }
 
     const { cityId } = form;
     if (!cities.some((city) => city.id === cityId)) {
@@ -333,9 +405,10 @@ function App() {
       return;
     }
 
-    submit("/api/materials", form, "material", setMaterialError, (material) => {
+    submit("/api/materials", { ...form, publicationRightsConfirmed: true }, "material", setMaterialError, (material) => {
       const { city_id: savedCityId, ...savedMaterial } = material;
-      setMaterials((previous) => [{ ...savedMaterial, cityId: savedCityId }, ...previous]);
+      setMaterials((previous) => [{ ...savedMaterial, cityId: savedCityId },
+        ...previous.filter(({ id }) => id !== savedMaterial.id)]);
       selectCity(savedCityId);
       setShowForm(false);
       setForm({ cityId: savedCityId, title: "", author: "", url: "", description: "" });
@@ -350,7 +423,7 @@ function App() {
   }
 
   return (
-    <div className="app">
+    <div className="app" style={insets}>
       <header className="topbar">
         <a
           className="brand"
@@ -365,18 +438,37 @@ function App() {
         </a>
 
         <div className="account">
+          {authInfo.status === "checking" && decision ? <LoadingStatus>Проверяем авторизацию…</LoadingStatus> : (
           <span className="account-status" role="status">
             {authInfo.status === "authenticated" ? (
               <>
                 ВКонтакте · ID {authInfo.user.vkUserId} ·{" "}
-                {authInfo.user.isAdmin
-                  ? "Администратор"
-                  : "Педагог"}
+                {authInfo.user.blocked ? "Публикации и жалобы заблокированы"
+                  : authInfo.user.isAdmin ? "Администратор" : "Педагог"}
               </>
             ) : (
-              authInfo.message
+              authInfo.status === "checking" ? "Ознакомьтесь с документами для входа." : authInfo.message
             )}
           </span>
+          )}
+          {authInfo.retryable && <button className="secondary-button" type="button" onClick={() => {
+            setAuthInfo({ status: "checking" });
+            setAuthAttempt((attempt) => attempt + 1);
+          }}>Повторить вход</button>}
+          <button type="button" className="secondary-button" aria-expanded={privacyOpen}
+            aria-controls="privacy-section" onClick={() => {
+              setPrivacyOpen(!privacyOpen);
+              setSupportOpen(false);
+            }}>
+            Персональные данные
+          </button>
+          <button type="button" className="secondary-button" aria-expanded={supportOpen}
+            aria-controls="support-section" onClick={() => {
+              setSupportOpen(!supportOpen);
+              setPrivacyOpen(false);
+            }}>Помощь и поддержка</button>
+          {canBrowse && <button type="button" className="secondary-button" aria-expanded={legalOpen}
+            aria-controls="legal-section" onClick={() => setLegalOpen(!legalOpen)}>Правовые документы</button>}
           {authInfo.user?.isAdmin && (
             <button
               className="secondary-button"
@@ -394,8 +486,48 @@ function App() {
         </div>
       </header>
 
+      <div id="legal-section" className={showLegal ? "page privacy-region" : undefined} hidden={!showLegal}>
+        {showLegal && <>
+          <LegalPanel pack={legalPack} busy={Boolean(decision)} focusHeading={authInfo.status === "reaccept"}
+            onAccept={insideVk && !authInfo.token && !declined && !decision ? (selected) => {
+              setAuthInfo({ status: "checking" });
+              setDecision(selected);
+            } : undefined}
+            onDecline={() => {
+              setDeclined(true);
+              setAuthInfo({ status: "declined", message: "Вы отказались. Вход и каталог внутри ВКонтакте недоступны." });
+            }}
+            onReview={declined ? () => setDeclined(false) : undefined} />
+          {!legalPack && (legalError ? <>
+            <p role="alert">{legalError}</p>
+            <button type="button" className="secondary-button" onClick={() => {
+              setLegalError("");
+              setLegalAttempt((attempt) => attempt + 1);
+            }}>Повторить загрузку документов</button>
+          </> : <LoadingStatus>Загружаем документы…</LoadingStatus>)}
+        </>}
+      </div>
+      <div id="privacy-section" className={privacyOpen ? "page privacy-region" : undefined} hidden={!privacyOpen}>
+        {privacyOpen && <PrivacyPanel key={authInfo.token || "guest"} token={authInfo.token} requestApi={requestApi} onWithdraw={() => {
+          activeToken.current = null;
+          setRenewalToken(null);
+          setDecision(null);
+          setDeclined(true);
+          setAdminOpen(false);
+          setAuthInfo({ status: "declined", message: "Согласие отозвано. Вход возможен после нового открытия витрины через ВКонтакте." });
+        }} onOpenSupport={() => {
+          setPrivacyOpen(false);
+          setSupportOpen(true);
+        }} />}
+      </div>
+      <div id="support-section" className={supportOpen ? "page privacy-region" : undefined} hidden={!supportOpen}>
+        {supportOpen && <SupportPanel onOpenPrivacy={() => {
+          setSupportOpen(false);
+          setPrivacyOpen(true);
+        }} />}
+      </div>
 
-      {adminOpen && authInfo.user?.isAdmin ? (
+      {canBrowse && (adminOpen && authInfo.user?.isAdmin ? (
         <AdminPanel
           token={authInfo.token}
           busy={adminBusy}
@@ -436,7 +568,7 @@ function App() {
           </div>
         </section>
 
-        {catalog.loading && <p role="status">Загружаем города и материалы…</p>}
+        {catalog.loading && <LoadingStatus>Загружаем города и материалы…</LoadingStatus>}
         {catalog.error && (
           <div>
             <p role="alert">Не удалось загрузить города и материалы. {catalog.error}</p>
@@ -529,6 +661,10 @@ function App() {
               />
             </label>
 
+            <label className="publication-rights">
+              <input type="checkbox" name="publicationRightsConfirmed" required disabled={writesDisabled} />
+              Я подтверждаю, что имею необходимые права на размещение материала и законное основание для публикации сведений об авторе.
+            </label>
             {materialError && <p role="alert">{materialError}</p>}
             <button className="primary-button" type="submit" disabled={writesDisabled}>
               {submission === "material" ? "Сохраняем…" : "Добавить материал"}
@@ -726,12 +862,12 @@ function App() {
 
             <div className="materials-list">
               {cityMaterials.map((item) => {
-                const url = externalUrl(item.url);
+                const url = vkAwayUrl(item.url);
                 return (
                   <article className="material-item" key={item.id}>
                     <span className="material-tag"><Icon name="pin" />{selectedCityRecord && placeLabel(selectedCityRecord)}</span>
                     <h3>{item.title}</h3>
-                    <p>
+                    <p className="material-description">
                       {item.description || "Описание не добавлено."}
                     </p>
 
@@ -743,6 +879,7 @@ function App() {
                         </a>
                       )}
                     </div>
+                    <ReportMaterial materialId={item.id} token={authInfo.token} blocked={authInfo.user?.blocked} requestApi={requestApi} />
                   </article>
                 );
               })}
@@ -779,7 +916,7 @@ function App() {
           <span>Закрытый клуб педагогов</span>
         </footer>
       </main>
-      )}
+      ))}
     </div>
   );
 }

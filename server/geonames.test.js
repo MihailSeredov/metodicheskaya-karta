@@ -159,14 +159,21 @@ test("migrated API validates GeoNames IDs, warns for manual matches and keeps ex
   const { port } = reservation.address();
   await new Promise((resolve) => reservation.close(resolve));
   const secret = randomBytes(32).toString("hex");
+  const documentsFile = path.join(__dirname, "test-legal-documents.json");
+  const migrated = new Database(path.join(dir, "methodicheskaya-map.db"));
+  const consent = require("./consent").setupConsent(migrated, documentsFile);
+  const grants = new Map(["510002", "510003"].map((id) => [id, consent.issueGrant(id, Math.floor(Date.now() / 1000))]));
+  migrated.close();
   const child = spawn(process.execPath, [path.join(__dirname, "index.js")], {
     cwd: dir,
     env: { ...process.env, PORT: String(port), VK_APP_ID: "123", VK_PROTECTED_KEY: "geo-test-key",
-      SESSION_SECRET: secret, ADMIN_VK_IDS: "", CORS_ORIGINS: "", TRUSTED_PROXIES: "", GEONAMES_DB: catalog },
+      SESSION_SECRET: secret, ADMIN_VK_IDS: "", CORS_ORIGINS: "", TRUSTED_PROXIES: "", GEONAMES_DB: catalog,
+      LEGAL_DOCUMENTS_FILE: documentsFile },
     stdio: "ignore",
   });
   const closed = once(child, "close");
-  const token = (vkUserId) => jwt.sign({ vkUserId }, secret, { issuer: "methodicheskaya-karta", expiresIn: 60 });
+  const token = (vkUserId) => jwt.sign({ vkUserId, grantId: grants.get(vkUserId) }, secret,
+    { issuer: "methodicheskaya-karta", expiresIn: 60 });
   const administrator = token("510002");
   const member = token("510003");
   async function api(route, status, { method = "GET", body, jwtToken } = {}) {
